@@ -5,9 +5,17 @@
 
 # Uma for Music Assistant
 
-This community player provider is in early development. Music Assistant can
-load it, but it does not discover speakers, register players, or play audio yet.
-For direct speaker control in Python, see [py-uma](https://github.com/uma-audio/py-uma).
+Play music on Uma speakers, group rooms, adjust volume and mute, and send
+announcements from Music Assistant. Each speaker appears as a player and
+reports changes made on the speaker itself.
+
+Uma lowers music during local announcements. You can play an announcement
+more quietly, but its volume cannot exceed the speaker's current level.
+
+Use Music Assistant 2.11 or nightly and speaker firmware with Conductor audio
+v3 and control v1. Keep speakers and server on a trusted network. Speakers
+fetch audio from Music Assistant's stream server, so its base URL must be
+reachable from each speaker.
 
 ## Enable DEV SERVER on Home Assistant OS
 
@@ -18,9 +26,14 @@ For direct speaker control in Python, see [py-uma](https://github.com/uma-audio/
 3. Leave **Server repository** and **Frontend repository** blank. Use the
    [installer](#test-a-pushed-checkout) below, or set **Provider repository**
    to `uma-audio/ma-uma@main` in **Configuration** and start the app.
-   To test the first release, use `uma-audio/ma-uma@v0.0.1`.
-4. Open **Web UI** and add **Uma** under player providers. The first release
-   registers no speakers. To switch back, stop DEV SERVER and start the regular app.
+4. Open **Web UI** and add **Uma** under player providers. Select a discovered
+   speaker and start playback. To switch back, stop DEV SERVER and start the
+   regular app.
+
+Discovery uses `_conductor._udp.local.` over mDNS. If multicast cannot reach a
+speaker, add its IPv4 address under **Manual IP addresses for discovery** in
+the provider's advanced settings. Manual discovery uses UDP 4011 for control
+and UDP 4010 for group audio.
 
 ## Test a pushed checkout
 
@@ -44,12 +57,28 @@ branch. It never pushes or switches your checkout.
 See the [official development guide](https://contributors.music-assistant.io/providers/building-a-provider/#on-a-music-assistant-server)
 for Docker and [GitHub Issues](https://github.com/uma-audio/ma-uma/issues) for help.
 
-To test setup locally without a running server, run this from the repository root.
+## Development
+
+Run the tests from the repository root without a running server or speakers.
+Use the `nightly` image tag to test the development version of Music Assistant.
 
 ```sh
 docker run --rm --network none --entrypoint python \
   --volume "$PWD:/repo:ro" --workdir /repo \
   ghcr.io/music-assistant/server:2.11 -B -m unittest discover -s tests -v
+```
+
+The provider bundles [py-uma](https://github.com/uma-audio/py-uma) under
+[`uma/py_uma/`](uma/py_uma/). To refresh it from a sibling checkout, select
+the commit below, replace the directory and check that the
+[manifest requirements](uma/manifest.json) match its `pyproject.toml`.
+
+```sh
+revision=c412e9a19922ff61ddf33ced2219ad8ea83bb494
+git rm -r -- uma/py_uma
+git -C ../py-uma archive "$revision" src/py_uma | tar -x -C uma --strip-components=1
+git -C ../py-uma show "$revision:LICENSE" > uma/py_uma/LICENSE
+git add uma/py_uma
 ```
 
 ## Release
@@ -64,12 +93,12 @@ docker run --rm --network none --entrypoint python \
 
 ## Community catalog
 
-Uma has not been submitted to the Marketplace. Once speaker support is
-ready, update the setup instructions and [manifest](uma/manifest.json),
-then publish and test a release. The repository owner or a listed code owner
-can [submit the provider](https://github.com/music-assistant/community-catalog/issues/new?template=submit-provider.yml)
+Uma has not been submitted to the Marketplace. After testing a release, the
+repository owner or a listed code owner can
+[submit the provider](https://github.com/music-assistant/community-catalog/issues/new?template=submit-provider.yml)
 with repository `uma-audio/ma-uma`, folder `uma`, and no tag prefix.
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](LICENSE). The bundled [py-uma library](uma/py_uma/LICENSE)
+is copyright 2026 x-tech UG (haftungsbeschränkt) and uses the same license.

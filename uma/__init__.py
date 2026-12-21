@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from music_assistant.models.player_provider import PlayerProvider
+from music_assistant_models.enums import ProviderFeature
+
+from .provider import UmaProvider
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -14,6 +16,6 @@ if TYPE_CHECKING:
 
 async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
-) -> PlayerProvider:
-    """Load the provider without registering any speakers."""
-    return PlayerProvider(mass, manifest, config)
+) -> UmaProvider:
+    """Create one provider for all Uma speakers on the local network."""
+    return UmaProvider(mass, manifest, config, {ProviderFeature.SYNC_PLAYERS})

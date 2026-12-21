@@ -3,9 +3,9 @@
   "domain": "uma",
   "name": "Uma",
   "stage": "alpha",
-  "description": "Player provider for Uma speakers. This early build loads without discovering or controlling speakers.",
+  "description": "Discover Uma speakers on your network, play music, group rooms and send announcements.",
   "codeowners": ["@ClemensElflein"],
-  "requirements": [],
+  "requirements": ["protobuf>=6.33.5,<8", "zeroconf>=0.151.5,<1"],
   "documentation": "https://github.com/uma-audio/ma-uma#readme",
   "support_url": "https://github.com/uma-audio/ma-uma/issues",
   "multi_instance": false
