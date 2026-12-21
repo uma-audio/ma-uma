@@ -313,6 +313,12 @@ def command_set_group_input_order(revision: int, inputs: list[tuple[int, int]]) 
     return COMMAND_KINDS["set_group_input_order"], order.SerializeToString()
 
 
+def command_set_single_speaker(enabled: bool) -> tuple[int, bytes]:
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be a boolean")
+    return COMMAND_KINDS["set_single_speaker"], pb.SetSingleSpeaker(enabled=enabled).SerializeToString()
+
+
 def command_join(address: str, port: int) -> tuple[int, bytes]:
     leader = pb.Endpoint(address=int.from_bytes(socket.inet_aton(address), "big"), port=port)
     return COMMAND_KINDS["join"], pb.Join(leader=leader).SerializeToString()
@@ -375,6 +381,7 @@ def _decode_node(node, state: dict) -> None:
         "name": node.name, "role": _name(ROLES, node.role), "latency_ms": node.latency_ms,
         "publisher_id": f"{node.publisher_id:016x}", "publisher_instance": node.publisher_instance,
         "publisher_source": node.publisher_source,
+        "single_speaker": node.single_speaker if node.HasField("single_speaker") else None,
         "sink_channels": node.sink_channels, "channel_selection": _name(CHANNEL_SELECTIONS, node.channel_selection),
         "codec": {"codec": _name(CODECS, codec.codec), "opus_bitrate_kbps": codec.opus_bitrate_kbps,
                   "opus_complexity": codec.opus_complexity, "opus_loss_percent": codec.opus_loss_percent,

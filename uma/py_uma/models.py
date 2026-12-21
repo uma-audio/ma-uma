@@ -169,6 +169,7 @@ class NodeSnapshot:
     publisher_id: NodeId | None = None
     publisher_instance: int | None = None
     publisher_source: int | None = None
+    single_speaker: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

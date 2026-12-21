@@ -70,6 +70,10 @@ class Player(Protocol):
 
     async def leave(self, node_id: NodeId, *, timeout: float) -> GroupChange: ...
 
+    async def set_single_speaker(
+        self, leader_id: NodeId, enabled: bool, *, timeout: float
+    ) -> NodeSnapshot: ...
+
     async def set_volume(
         self, node_id: NodeId, *, level: float | None, muted: bool | None, timeout: float
     ) -> NodeSnapshot: ...

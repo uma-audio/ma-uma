@@ -282,6 +282,10 @@ class PlayerControl:
         ):
             return GroupChange(node, leader)
 
+        for participant in (node, leader):
+            if participant.single_speaker:
+                raise CommandRejected(participant.node_id, AckStatus.NOT_SUPPORTED)
+
         endpoint = self._nodes.resolve(leader_id)
         if endpoint.audio_port is None:
             raise ValueError("the leader needs a known IPv4 audio endpoint")
@@ -321,6 +325,9 @@ class PlayerControl:
                 return False
             if leader_id is None:
                 return all(self._detached(member_id, node_id, ack) for member_id in observable)
+            # A bonded follower can be released locally after its leader is gone.
+            if node.single_speaker and not node.subscribed_to_leader:
+                return True
             leader = self._fresh(leader_id, ack)
             return (
                 leader is not None
@@ -336,6 +343,21 @@ class PlayerControl:
                 self._group_change(node, leader_id, former), detail="leave did not converge"
             ) from error
         return self._group_change(node, leader_id, former)
+
+    async def set_single_speaker(
+        self, leader_id: NodeId, enabled: bool, *, timeout: float
+    ) -> NodeSnapshot:
+        leader = self._require_current(leader_id).snapshot
+        if leader.role is Role.FOLLOWER:
+            raise CommandRejected(leader_id, AckStatus.NOT_LEADER)
+        if leader.single_speaker is None:
+            raise CommandRejected(leader_id, AckStatus.NOT_SUPPORTED)
+        return await self._apply(
+            leader_id,
+            conductor.command_set_single_speaker(enabled),
+            timeout,
+            lambda node: node.single_speaker is enabled and node.role is not Role.FOLLOWER,
+        )
 
     async def set_volume(
         self, node_id: NodeId, *, level: float | None, muted: bool | None, timeout: float
@@ -374,6 +396,8 @@ class PlayerControl:
     ) -> NodeSnapshot:
         wire = _level(level)
         leader = self._leader(self._require_current(node_id).snapshot).snapshot
+        if leader.single_speaker:
+            return await self.set_volume(leader.node_id, level=level, muted=None, timeout=timeout)
         if leader.volume is None or leader.members is None:
             raise NodeUnavailable(leader.node_id)
         # Group volume scales from the loudest reported member. The leader

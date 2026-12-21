@@ -6,8 +6,14 @@
 # Uma for Music Assistant
 
 Play music on Uma speakers, group rooms, adjust volume and mute, and send
-announcements from Music Assistant. Each speaker appears as a player and
-reports changes made on the speaker itself.
+announcements from Music Assistant. Each player reports changes made on
+the speakers themselves.
+
+Mark a group as a single speaker in the Uma app to show just its leader
+in Music Assistant. All members share volume and mute. Music Assistant
+plays announcements through the shared stream, briefly interrupting music.
+Use the Uma app to separate the speakers or release a follower whose leader
+is gone. The individual players return with their settings and queues.
 
 Uma lowers music during local announcements. You can play an announcement
 more quietly, but its volume cannot exceed the speaker's current level.
@@ -126,7 +132,7 @@ the commit below, replace the directory and check that the
 [manifest requirements](uma/manifest.json) match its `pyproject.toml`.
 
 ```sh
-revision=c412e9a19922ff61ddf33ced2219ad8ea83bb494
+revision=44874e4c3fbda9478e91957d5ed254aad2bcdb40
 git rm -r -- uma/py_uma
 git -C ../py-uma archive "$revision" src/py_uma | tar -x -C uma --strip-components=1
 git -C ../py-uma show "$revision:LICENSE" > uma/py_uma/LICENSE

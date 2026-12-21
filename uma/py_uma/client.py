@@ -135,6 +135,12 @@ class UmaClient:
         """Detach a follower or dissolve the selected leader's group."""
         return await self._player().leave(node_id, timeout=timeout)
 
+    async def set_single_speaker(
+        self, leader_id: NodeId, enabled: bool, *, timeout: float = 8.0
+    ) -> NodeSnapshot:
+        """Enable or disable single-speaker mode and confirm the leader's state."""
+        return await self._player().set_single_speaker(leader_id, enabled, timeout=timeout)
+
     async def set_volume(
         self,
         node_id: NodeId,
@@ -143,13 +149,13 @@ class UmaClient:
         muted: bool | None = None,
         timeout: float = 3.0,
     ) -> NodeSnapshot:
-        """Adjust the selected physical speaker and confirm its volume state."""
+        """Adjust the speaker's level or mute, shared in single-speaker mode."""
         return await self._player().set_volume(node_id, level=level, muted=muted, timeout=timeout)
 
     async def set_group_volume(
         self, node_id: NodeId, level: float, *, timeout: float = 3.0
     ) -> NodeSnapshot:
-        """Scale volumes through the selected node's current leader."""
+        """Scale group volumes or set the absolute level in single-speaker mode."""
         return await self._player().set_group_volume(node_id, level, timeout=timeout)
 
     def active_source(self, node_id: NodeId) -> Source | None:

@@ -160,6 +160,53 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertEqual(self.kitchen.group_members, [])
         self.assertIsNone(self.hall.synced_to)
 
+    async def test_single_speaker_uses_the_leader_and_blocks_group_changes(
+        self,
+    ) -> None:
+        player = self.kitchen
+        bonded = replace(LEADER, single_speaker=True)
+        self.client.get_node.side_effect = {
+            player.node_id: bonded,
+            self.hall.node_id: HALL,
+        }.get
+        # A queued ungroup must see a bond even before MA has published it.
+        with self.assertRaises(PlayerCommandFailed):
+            await player.ungroup()
+        player.update_node(bonded)
+        self.assertEqual(player.group_members, [])
+        self.assertEqual(player.can_group_with, set())
+        self.assertNotIn(PlayerFeature.SET_MEMBERS, player.supported_features)
+        self.assertNotIn(PlayerFeature.PLAY_ANNOUNCEMENT, player.supported_features)
+
+        quiet = replace(bonded, volume=py_uma.Volume(0.35, False))
+        self.client.set_volume.side_effect = [
+            quiet,
+            replace(quiet, volume=py_uma.Volume(0.35, True)),
+        ]
+        await player.volume_set(35)
+        await player.volume_mute(True)
+        self.assertEqual(
+            self.client.set_volume.await_args_list,
+            [call(player.node_id, level=0.35), call(player.node_id, muted=True)],
+        )
+        self.client.play_music.return_value = py_uma.MediaOperation(
+            player.node_id, "op", py_uma.MediaKind.MUSIC
+        )
+        await player.play_media(PlayerMedia(uri="queue-item", source_id="queue"))
+        with self.assertRaises(PlayerCommandFailed):
+            await self.hall.set_members([player.protocol_id])
+        with self.assertRaises(PlayerCommandFailed):
+            await player.set_members(player_ids_to_remove=[player.protocol_id])
+        self.client.stop_media.assert_not_called()
+        self.client.join.assert_not_called()
+        self.client.leave.assert_not_called()
+        player.update_node(LEADER)
+        self.assertIn(PlayerFeature.SET_MEMBERS, player.supported_features)
+        self.assertIn(PlayerFeature.PLAY_ANNOUNCEMENT, player.supported_features)
+        self.assertEqual(
+            player.group_members, [player.protocol_id, self.hall.protocol_id]
+        )
+
     async def test_command_errors_do_not_create_group(self) -> None:
         self.client.join.side_effect = py_uma.GroupConvergenceError(
             py_uma.GroupChange(HALL)
@@ -303,6 +350,9 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertEqual(
             self.kitchen.source_list[0].owner_player_id, self.hall.protocol_id
         )
+        self.kitchen.update_node(replace(leader, single_speaker=True))
+        self.assertIsNone(self.kitchen.source_list[0].owner_player_id)
+        self.kitchen.update_node(leader)
         await self.kitchen.next_track()
         await self.kitchen.previous_track()
         self.assertEqual(

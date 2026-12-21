@@ -116,7 +116,6 @@ class UmaPlayer(PlayerProtocol):
             PlayerFeature.SET_MEMBERS,
             PlayerFeature.NEXT_PREVIOUS,
         }
-        self._attr_can_group_with = {provider.instance_id}
         self.group_inputs = GroupInputs(self.client, self.node_id, self._group_option)
         self._apply_node(node)
 
@@ -275,12 +274,35 @@ class UmaPlayer(PlayerProtocol):
     def prefer_native_grouping(self) -> bool:
         return True
 
+    @property
+    def grouping_locked(self) -> bool:
+        return self.node.single_speaker is True
+
+    @property
+    def supported_features(self) -> set[PlayerFeature]:
+        if self.grouping_locked:
+            # Native announcements play locally. Let MA use the shared music stream.
+            return self._attr_supported_features - {
+                PlayerFeature.SET_MEMBERS,
+                PlayerFeature.PLAY_ANNOUNCEMENT,
+            }
+        return self._attr_supported_features
+
+    def _require_groupable(self) -> None:
+        current = self.client.get_node(self.node_id)
+        if self.grouping_locked or (current and current.single_speaker is True):
+            raise PlayerCommandFailed("Separate the speakers in the Uma app first")
+
     async def set_members(
         self,
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
         """Change membership one speaker at a time, using confirmed topology."""
+        self._require_groupable()
+        for member_id in player_ids_to_add or ():
+            if member_id != self.protocol_id:
+                self._member(member_id)._require_groupable()
         if self.protocol_id in (player_ids_to_remove or ()):
             await self.ungroup()
         else:
@@ -301,6 +323,7 @@ class UmaPlayer(PlayerProtocol):
 
     async def ungroup(self) -> None:
         """Leave as a follower or dissolve the group as its leader."""
+        self._require_groupable()
         self._apply_group(await _command(self.client.leave(self.node_id)))
 
     async def set_option(
@@ -452,7 +475,14 @@ class UmaPlayer(PlayerProtocol):
         self.node = node
         self._inputs = self._publisher_inputs(node)
         self._attr_name = node.name or f"Uma {node.node_id:016x}"
-        self._attr_available = node.availability is Availability.ONLINE
+        self._attr_available = (
+            node.availability is Availability.ONLINE
+            and node.role is not None
+            and not (self.grouping_locked and node.role is Role.FOLLOWER)
+        )
+        self._attr_can_group_with = (
+            set() if self.grouping_locked else {self.provider_id}
+        )
         self._attr_device_info.ip_address = (
             node.endpoint.host if node.endpoint else None
         )
@@ -468,7 +498,12 @@ class UmaPlayer(PlayerProtocol):
             self.invalidate_cache()
         previous_group = self._attr_group_members
         self._attr_group_members = []
-        if self.available and node.role is Role.LEADER and node.members:
+        if (
+            self.available
+            and not self.grouping_locked
+            and node.role is Role.LEADER
+            and node.members
+        ):
             self._attr_group_members = [
                 self.protocol_id,
                 *(protocol_id(m.node_id) for m in node.members),
@@ -522,7 +557,7 @@ class UmaPlayer(PlayerProtocol):
                 passive=True,
                 is_input=source.name in ("usb", "bluetooth"),
                 owner_player_id=protocol_id(publisher_id)
-                if publisher_id != self.node_id
+                if publisher_id != self.node_id and not self.grouping_locked
                 else None,
                 can_play_pause=_PLAY_PAUSE in caps,
                 can_next_previous=source == verified and _SKIP in caps,
