@@ -113,6 +113,7 @@ class Source:
     priority: int
     active: bool
     capabilities: SourceCapability
+    latency_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +170,7 @@ class NodeSnapshot:
     publisher_id: NodeId | None = None
     publisher_instance: int | None = None
     publisher_source: int | None = None
+    single_speaker: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -24,6 +24,7 @@ SPEAKER = NodeSnapshot(
     endpoint=Endpoint("192.0.2.1", audio_port=4010),
     availability=Availability.ONLINE,
     role=Role.STANDALONE,
+    single_speaker=False,
 )
 
 
@@ -37,6 +38,7 @@ class TestUma(IsolatedAsyncioTestCase):
 
         self.players = Mock(
             register=AsyncMock(side_effect=register),
+            unregister=AsyncMock(side_effect=self.protocols.pop),
             get_protocol=self.protocols.get,
         )
         self.players.wants_protocol.return_value = True
@@ -130,6 +132,96 @@ class TestUma(IsolatedAsyncioTestCase):
         self.assertTrue(stopped.is_set())
         self.client.__aexit__.assert_awaited_once()
 
+    async def test_single_speaker_discovery_and_release(self) -> None:
+        leader = replace(
+            SPEAKER,
+            role=Role.LEADER,
+            members=(py_uma.GroupMember(2), py_uma.GroupMember(3)),
+            single_speaker=False,
+        )
+        follower = replace(
+            SPEAKER,
+            node_id=2,
+            role=Role.FOLLOWER,
+            leader_id=leader.node_id,
+            subscribed_to_leader=True,
+            single_speaker=False,
+        )
+        sub = replace(follower, node_id=3, single_speaker=True)
+        # A subscription grant can arrive before the first state packet.
+        self.client.nodes.return_value = (leader, follower, replace(sub, role=None))
+        await self.provider.discover_players()
+        player = self.protocols[protocol_id(leader.node_id)]
+        self.assertEqual(len(self.protocols), 2)
+
+        bonded = replace(leader, single_speaker=True)
+        self.client.nodes.return_value = (follower, sub, bonded)
+        await self.provider.discover_players()
+        self.assertEqual(self.protocols, {player.protocol_id: player})
+        self.players.unregister.assert_awaited_once_with(protocol_id(2))
+        self.players.remove_protocol.assert_not_called()
+        self.assertEqual(player.group_members, [])
+        self.assertTrue(player.grouping_locked)
+
+        waiting = replace(follower, single_speaker=True, subscribed_to_leader=False)
+        self.client.nodes.return_value = (
+            waiting,
+            sub,
+            replace(bonded, availability=Availability.OFFLINE),
+        )
+        await self.provider.discover_players()
+        self.assertFalse(player.available)
+        self.assertEqual(len(self.protocols), 1)
+
+        self.client.nodes.return_value = (
+            leader,
+            follower,
+            replace(sub, single_speaker=False),
+        )
+        await self.provider.discover_players()
+        self.assertIs(self.protocols[player.protocol_id], player)
+        self.assertTrue(player.available)
+        self.assertFalse(player.grouping_locked)
+        self.assertEqual(set(player.group_members), set(self.protocols))
+        self.assertEqual(self.protocols[protocol_id(2)].synced_to, player.protocol_id)
+        self.assertEqual(len(self.protocols), 3)
+
+    async def test_bonded_leader_hides_member_still_reporting_standalone(self) -> None:
+        member = replace(SPEAKER, node_id=2, single_speaker=False)
+        self.client.nodes.return_value = (member, SPEAKER)
+        await self.provider.discover_players()
+        leader = replace(
+            SPEAKER,
+            role=Role.LEADER,
+            single_speaker=True,
+            members=(py_uma.GroupMember(member.node_id),),
+        )
+        self.client.nodes.return_value = (member, leader)
+        await self.provider.discover_players()
+        await self.provider.discover_players()
+        self.assertEqual(list(self.protocols), [protocol_id(leader.node_id)])
+        self.players.unregister.assert_awaited_once_with(protocol_id(member.node_id))
+        self.players.remove_protocol.assert_not_called()
+        self.client.nodes.return_value = (member, SPEAKER)
+        await self.provider.discover_players()
+        self.assertTrue(self.protocols[protocol_id(member.node_id)].available)
+
+    async def test_orphan_stays_hidden_until_locally_released(self) -> None:
+        orphan = replace(
+            SPEAKER,
+            role=Role.FOLLOWER,
+            single_speaker=True,
+            subscribed_to_leader=False,
+            leader_id=42,
+        )
+        self.client.nodes.return_value = (orphan,)
+        await self.provider.discover_players()
+        self.players.register.assert_not_awaited()
+        self.client.nodes.return_value = (replace(SPEAKER, single_speaker=False),)
+        await self.provider.discover_players()
+        self.assertTrue(self.protocols[protocol_id(SPEAKER.node_id)].available)
+        self.client.leave.assert_not_called()
+
     async def test_bluetooth_artwork_follows_the_publisher(self) -> None:
         art = py_uma.Artwork(42, size=6, content_type="image/jpeg")
         track = py_uma.NowPlaying(
@@ -141,7 +233,10 @@ class TestUma(IsolatedAsyncioTestCase):
             py_uma.SourceKind.BLUETOOTH,
             10,
             True,
-            py_uma.SourceCapability.ARTWORK,
+            py_uma.SourceCapability.PLAY
+            | py_uma.SourceCapability.PAUSE
+            | py_uma.SourceCapability.ARTWORK,
+            latency_ms=500,
         )
         leader = replace(
             SPEAKER,

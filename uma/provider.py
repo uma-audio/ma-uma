@@ -13,7 +13,7 @@ from music_assistant.models.player_provider import PlayerProvider
 from .artwork import inline_cover
 from .group_inputs import Watch, watch_inputs
 from .player import UmaPlayer, protocol_id
-from .py_uma import Availability, Endpoint, UmaClient, UmaError
+from .py_uma import Availability, Endpoint, Role, UmaClient, UmaError
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry
@@ -73,15 +73,38 @@ class UmaProvider(PlayerProvider):
         async with self._discovery_lock:
             if self.unloading:
                 return
-            for node in self.client.nodes():
+            nodes = self.client.nodes()
+            bonded_leaders = {
+                node.node_id: node
+                for node in nodes
+                if node.role is Role.LEADER
+                and node.single_speaker
+                and node.availability is Availability.ONLINE
+            }
+            # A member's last report can still say standalone when its leader bonds.
+            bonded_members = {
+                member.node_id
+                for leader in bonded_leaders.values()
+                for member in leader.members or ()
+            }
+            for node in nodes:
                 identifier = protocol_id(node.node_id)
                 try:
-                    if player := self.get_protocol(identifier):
+                    player = self.get_protocol(identifier)
+                    if node.node_id in bonded_members or (
+                        node.role is Role.FOLLOWER
+                        and (node.single_speaker or node.leader_id in bonded_leaders)
+                    ):
+                        # Detach their outputs but keep their MA settings and queues.
+                        if player:
+                            await self.mass.players.unregister(identifier)
+                    elif player:
                         # Keep media handles across temporary disconnections.
                         assert isinstance(player, UmaPlayer)
                         player.update_node(node)
                     elif (
                         node.availability is Availability.ONLINE
+                        and node.role is not None
                         and self.mass.players.wants_protocol(identifier)
                     ):
                         await self.mass.players.register(UmaPlayer(self, node))

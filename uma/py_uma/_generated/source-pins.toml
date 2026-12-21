@@ -5,17 +5,17 @@ nanopb_revision = "cad3c18ef15a663e30e3e43e3a752b66378adec1"
 
 [conductor]
 source = "https://github.com/uma-audio/conductor"
-revision = "548fb7cfef88dc4c1d2582bfaa53c10261966e91"
+revision = "00a615bebfeb5e4c055accdf2818342d1ae7842e"
 schema = "proto/conductor_control.proto"
-schema_sha256 = "749efc1d23671f9c0cdfb6662435ac006419ef8f40d83ae4c6916d8a1fe8aa9f"
+schema_sha256 = "85c9da12bf6e260f1ba1e0f4f15c0a243f5f714de5d2f8fcde7167ba4bc0af16"
 options = "proto/conductor_control.options"
-options_sha256 = "5e6d943fa84dfd786de5149975964150cbd5254d8d7167917815a76a62ab2311"
+options_sha256 = "28d0669573e32dfa6c472281afc657ce84c960b8c6479ea597311b411ad2ffb8"
 generated = "conductor_control_pb2.py"
-generated_sha256 = "31921772e1f3134153feee35fd901e4f39088ad6a4393f9a73b45d742db4456f"
+generated_sha256 = "5d3127727bbf5979907ebcff99ffa7c9e2fc3bdf9c3143015dfe60595601d227"
 
 [bridge]
 source = "https://github.com/uma-audio/firmware"
-revision = "4c15633f640b0796c77ecd461ecf4ee196e47687"
+revision = "9a32bf52bf55ead4085bbd61ace94c4fcdb65b93"
 schema = "ESP/esp32-comms-bridge/proto/bridge_device.proto"
 schema_sha256 = "e0dadd1ae492ade5d841ab4794f6f68f6929fa35538172473365369210ecc651"
 options = "ESP/esp32-comms-bridge/proto/bridge_device.options"

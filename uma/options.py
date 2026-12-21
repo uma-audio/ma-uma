@@ -19,7 +19,6 @@ from .py_uma import (
     Codec,
     NodeSettings,
     NodeUnavailable,
-    Role,
 )
 
 if TYPE_CHECKING:
@@ -84,18 +83,27 @@ def player_options(node: NodeSnapshot) -> list[PlayerOption]:
                     },
                 )
             )
-        if (
-            node.role in (Role.LEADER, Role.STANDALONE)
-            and settings.latency_ms is not None
-        ):
-            options.append(
-                _integer(
-                    "latency_ms", "Group latency (ms)", settings.latency_ms, 50, 1270
+        if sources := node.sources:
+            name = "Latency for all local inputs (ms)"
+            latency = settings.latency_ms
+            if latency is None:
+                name = "Latency for all local inputs (ms, mixed)"
+                latency = next(
+                    (
+                        s.latency_ms
+                        for s in sources
+                        if s.source_id == node.selected_source_id
+                    ),
+                    sources[0].latency_ms,
                 )
-            )
+            options.append(_integer("latency_ms", name, latency, 50, 1270))
     # The publisher can be a follower. Codec changes affect its outgoing group
     # stream, independently of the FLAC/WAV stream received from MA.
-    if (codec := node.codec) and node.publisher_id in (None, node.node_id):
+    if (
+        (codec := node.codec)
+        and node.publisher_id == node.node_id
+        and node.publisher_instance
+    ):
         options.append(
             _choice(
                 "group_codec",

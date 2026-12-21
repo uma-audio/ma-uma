@@ -72,6 +72,7 @@ def project_state(snapshot: NodeSnapshot, payload: bytes) -> NodeSnapshot:
                 source.priority,
                 source.active,
                 SourceCapability(source.capabilities),
+                source.latency_ms,
             )
             for source in state.sources.sources
         )
@@ -86,6 +87,7 @@ def project_state(snapshot: NodeSnapshot, payload: bytes) -> NodeSnapshot:
             snapshot,
             role=None,
             leader_id=None,
+            single_speaker=None,
             publisher_id=None,
             publisher_instance=None,
             publisher_source=None,
@@ -101,8 +103,11 @@ def project_state(snapshot: NodeSnapshot, payload: bytes) -> NodeSnapshot:
         )
 
     node = state.node
+    # Node.latency_ms belongs to the publisher's running segment.
+    latencies = {source.latency_ms for source in sources or ()}
+    latency_ms = latencies.pop() if len(latencies) == 1 else None
     role = Role.FOLLOWER if node.role == pb.ROLE_FOLLOWER else Role.LEADER
-    if role is Role.LEADER and members == ():
+    if role is Role.LEADER and members == () and not node.single_speaker:
         role = Role.STANDALONE
     codec = None
     if node.HasField("codec"):
@@ -118,6 +123,7 @@ def project_state(snapshot: NodeSnapshot, payload: bytes) -> NodeSnapshot:
         snapshot,
         role=role,
         leader_id=node.leader_id or None,
+        single_speaker=node.single_speaker,
         publisher_id=node.publisher_id or None,
         publisher_instance=node.publisher_instance or None,
         publisher_source=node.publisher_source or None,
@@ -128,7 +134,7 @@ def project_state(snapshot: NodeSnapshot, payload: bytes) -> NodeSnapshot:
         codec=codec,
         stream_codec=Codec(conductor.CODECS[node.stream_codec]),
         settings=NodeSettings(
-            node.latency_ms,
+            latency_ms,
             ChannelSelection(conductor.CHANNEL_SELECTIONS[node.channel_selection])
             if node.sink_channels == 1
             else None,
