@@ -9,15 +9,36 @@ This community player provider is in early development. Music Assistant can
 load it, but it does not discover speakers, register players, or play audio yet.
 For direct speaker control in Python, see [py-uma](https://github.com/uma-audio/py-uma).
 
-## Test the provider
+## Enable DEV SERVER on Home Assistant OS
 
-On a test instance of the Music Assistant DEV SERVER app, set **Provider
-repository** to `uma-audio/ma-uma@v0.0.1` and start the app. Open the web UI
-and add **Uma** under player providers. Expect an empty player list on a
-fresh server. Use `uma-audio/ma-uma` to test the latest commit on `main`.
+1. In the Home Assistant app store, add `https://github.com/music-assistant/home-assistant-addon`
+   under **Repositories** and install **Music Assistant DEV SERVER**.
+2. Stop the regular Music Assistant app. Both apps use the same ports and
+   keep separate data.
+3. Leave **Server repository** and **Frontend repository** blank. Use the
+   [installer](#test-a-pushed-checkout) below, or set **Provider repository**
+   to `uma-audio/ma-uma@main` in **Configuration** and start the app.
+   To test the first release, use `uma-audio/ma-uma@v0.0.1`.
+4. Open **Web UI** and add **Uma** under player providers. The first release
+   registers no speakers. To switch back, stop DEV SERVER and start the regular app.
 
-The [development guide](https://contributors.music-assistant.io/providers/building-a-provider/#on-a-music-assistant-server)
-also covers Docker. Report issues in [this repository](https://github.com/uma-audio/ma-uma/issues).
+## Test a pushed checkout
+
+Enable SSH in the **Terminal & SSH** app. Run the [installer](scripts/install-haos.sh)
+from this checkout with Bash, Git, curl and SSH installed locally.
+
+```sh
+./scripts/install-haos.sh root@homeassistant.local
+./scripts/install-haos.sh --restart -p 2222 root@homeassistant.local
+```
+
+The script pins **Provider repository** to the current commit on the public
+GitHub `origin`. It never pushes and rejects uncommitted changes in `uma/`.
+Start or restart DEV SERVER to fetch the commit, or use `--restart` to do
+that automatically. SSH aliases work too.
+
+See the [official development guide](https://contributors.music-assistant.io/providers/building-a-provider/#on-a-music-assistant-server)
+for Docker and [GitHub Issues](https://github.com/uma-audio/ma-uma/issues) for help.
 
 To test setup locally without a running server, run this from the repository root.
 
