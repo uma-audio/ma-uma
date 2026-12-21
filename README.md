@@ -56,6 +56,14 @@ speaker, add its IPv4 address under **Manual IP addresses for discovery** in
 the provider's advanced settings. Manual discovery uses UDP 4011 for control
 and UDP 4010 for group audio.
 
+## Manage Bluetooth
+
+In the speaker's Uma settings, **Start pairing** disconnects the current phone and
+opens pairing for up to three minutes. **Stop pairing** closes the window early.
+Use **Refresh devices** to see paired addresses and connection status. **Forget
+device** removes that pairing from this speaker after confirmation. The phone
+must pair again before it can reconnect.
+
 ## Test a pushed checkout
 
 Enable SSH in the **Terminal & SSH** app. Run the [installer](scripts/install-haos.sh)
