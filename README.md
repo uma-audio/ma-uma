@@ -29,13 +29,17 @@ from this checkout with Bash, Git, curl and SSH installed locally.
 
 ```sh
 ./scripts/install-haos.sh root@homeassistant.local
-./scripts/install-haos.sh --restart -p 2222 root@homeassistant.local
+./scripts/install-haos.sh --branch main --restart -p 2222 root@homeassistant.local
 ```
 
-The script pins **Provider repository** to the current commit on the public
-GitHub `origin`. It never pushes and rejects uncommitted changes in `uma/`.
-Start or restart DEV SERVER to fetch the commit, or use `--restart` to do
-that automatically. SSH aliases work too.
+By default, the script pins **Provider repository** to the current commit.
+Use `--branch NAME` (or `-b NAME`) to fetch the latest commit on that GitHub
+branch each time DEV SERVER starts. Use `--restart` to start or restart it now.
+SSH aliases work too.
+
+The script warns about local changes and ignores them. If the current commit
+is unavailable on GitHub, it warns and stops unless you specify a public
+branch. It never pushes or switches your checkout.
 
 See the [official development guide](https://contributors.music-assistant.io/providers/building-a-provider/#on-a-music-assistant-server)
 for Docker and [GitHub Issues](https://github.com/uma-audio/ma-uma/issues) for help.

@@ -2,14 +2,25 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--restart] [-p PORT] [USER@]HOST"
-    echo "Pin Music Assistant DEV SERVER to the public GitHub commit checked out here."
+    echo "Usage: $0 [--branch NAME] [--restart] [-p PORT] [USER@]HOST"
+    echo "Pin DEV SERVER to the current commit or follow a public GitHub branch (-b, --branch)."
 }
 
 ssh_options=(-T)
 restart=false
+branch=
 while (( $# )); do
     case "$1" in
+        -b|--branch)
+            # SSH passes the ref through a shell. DEV SERVER treats pr-123 as a pull request.
+            if [[ ! ${2:-} =~ ^[a-zA-Z0-9_./+-]+$ || $2 =~ ^pr-[0-9]+$ ]] ||
+                ! git check-ref-format --branch "$2" >/dev/null 2>&1; then
+                echo "Expected a branch name such as main or feature/audio." >&2
+                exit 2
+            fi
+            branch=$2
+            shift
+            ;;
         --restart) restart=true ;;
         -p)
             if [[ ! ${2:-} =~ ^[0-9]{1,5}$ ]] || (( 10#$2 < 1 || 10#$2 > 65535 )); then
@@ -29,10 +40,9 @@ done
 
 cd "$(dirname "$0")/.."
 commit=$(git rev-parse --verify HEAD)
-changes=$(git status --porcelain --untracked-files=all -- uma/)
+changes=$(git status --porcelain --untracked-files=normal)
 if [[ -n $changes ]]; then
-    echo "Local changes in uma/. Commit and push them before installing." >&2
-    exit 1
+    echo "Warning: Local changes will be ignored. DEV SERVER fetches only files on GitHub." >&2
 fi
 
 origin=$(git remote get-url origin)
@@ -42,13 +52,26 @@ if [[ ! $origin =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com
 fi
 repo=${BASH_REMATCH[2]%.git}
 # The app fetches public GitHub sources on startup. Check without local credentials.
-url="https://raw.githubusercontent.com/$repo/$commit/uma/manifest.json"
-if ! status=$(curl -qfsS --max-time 20 -o /dev/null -w '%{http_code}' "$url") || [[ $status != 200 ]]; then
-    echo "Cannot read uma/manifest.json at $repo@$commit. Check that the commit is public." >&2
+has_public_manifest() {
+    local status
+    status=$(curl -qsS --max-time 20 -o /dev/null -w '%{http_code}' \
+        "https://raw.githubusercontent.com/$repo/$1/uma/manifest.json") || return 1
+    [[ $status == 200 ]]
+}
+
+if ! has_public_manifest "$commit"; then
+    echo "Warning: Cannot read uma/manifest.json at $repo@$commit. The commit may not be pushed." >&2
+    if [[ -z $branch ]]; then
+        echo "Push the commit or use --branch NAME to select a public branch." >&2
+        exit 1
+    fi
+fi
+if [[ -n $branch ]] && ! has_public_manifest "refs/heads/$branch"; then
+    echo "Cannot read uma/manifest.json on the public branch $repo@$branch." >&2
     exit 1
 fi
 
-ssh "${ssh_options[@]}" -- "$1" bashio /dev/stdin "$repo@$commit" "$restart" <<'REMOTE'
+ssh "${ssh_options[@]}" -- "$1" bashio /dev/stdin "$repo@${branch:-$commit}" "$restart" <<'REMOTE'
 set -euo pipefail
 provider=$1
 restart=$2
@@ -82,6 +105,6 @@ if "$restart"; then
         ha apps restart "$slug"
     fi
 else
-    echo "Start or restart Music Assistant DEV SERVER to fetch this commit."
+    echo "Start or restart Music Assistant DEV SERVER to fetch $provider."
 fi
 REMOTE
