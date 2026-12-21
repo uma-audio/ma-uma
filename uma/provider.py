@@ -11,6 +11,7 @@ from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
 from music_assistant.models.player_provider import PlayerProvider
 
 from .artwork import inline_cover
+from .group_inputs import Watch, watch_inputs
 from .player import UmaPlayer, protocol_id
 from .py_uma import Availability, Endpoint, UmaClient, UmaError
 
@@ -50,7 +51,17 @@ class UmaProvider(PlayerProvider):
 
     async def loaded_in_mass(self) -> None:
         """Publish speaker changes once MA can attach protocols."""
+        self._resources.enter_context(watch_inputs(self.client, self._input_page))
         self._watch_task = self.mass.create_task(self._watch_nodes())
+
+    def _input_page(
+        self, node_id: int, watch: Watch, payload: bytes, now: float
+    ) -> None:
+        if self.unloading:
+            return
+        player = self.get_protocol(protocol_id(node_id))
+        if isinstance(player, UmaPlayer):
+            player.group_inputs.receive(watch, payload, now)
 
     async def _watch_nodes(self) -> None:
         async with aclosing(self.client.watch_nodes()) as updates:
