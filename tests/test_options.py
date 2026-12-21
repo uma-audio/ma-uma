@@ -1,0 +1,173 @@
+"""Speaker options follow Conductor readback and native grouping roles."""
+
+import asyncio
+from dataclasses import replace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import Mock
+
+from music_assistant_models.enums import PlayerFeature
+from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
+
+from uma import py_uma
+from uma.player import UmaPlayer
+
+SETTINGS = py_uma.NodeSettings(
+    500, py_uma.ChannelSelection.MONO, py_uma.ClockSyncMode.BEATLOCK_FIXED
+)
+CODEC = py_uma.CodecSettings(py_uma.Codec.FLAC, 224, 6, 12, True)
+HTTP = py_uma.Source(
+    3, "http", py_uma.SourceKind.OTHER, 1, False, py_uma.SourceCapability(0)
+)
+SPEAKER = py_uma.NodeSnapshot(
+    1,
+    availability=py_uma.Availability.ONLINE,
+    role=py_uma.Role.STANDALONE,
+    settings=SETTINGS,
+    codec=CODEC,
+    sources=(HTTP,),
+)
+
+
+class TestOptions(IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.client = Mock(spec=py_uma.UmaClient)
+        self.client.get_node.return_value = SPEAKER
+        self.player = UmaPlayer(Mock(instance_id="uma", client=self.client), SPEAKER)
+
+    def options(self):
+        return {option.key: option.value for option in self.player.options}
+
+    async def test_current_values_and_speaker_updates(self):
+        self.assertIn(PlayerFeature.OPTIONS, self.player.supported_features)
+        self.assertEqual(
+            self.options(),
+            {
+                "channel_selection": "mono",
+                "clock_sync": "beatlock_fixed",
+                "latency_ms": 500,
+                "group_codec": "flac",
+                "opus_bitrate": 224,
+                "opus_fallback": True,
+                "priority_3": 1,
+            },
+        )
+        limited = replace(
+            SPEAKER,
+            settings=py_uma.NodeSettings(latency_ms=540),
+            codec=None,
+            sources=(replace(HTTP, priority=0),),
+        )
+        self.player.update_node(limited)
+        self.assertEqual(self.options(), {"latency_ms": 540, "priority_3": 0})
+        self.player.update_node(
+            replace(limited, availability=py_uma.Availability.OFFLINE)
+        )
+        self.assertEqual(self.options(), {})
+
+    async def test_independent_local_settings(self):
+        for key, value, expected in (
+            (
+                "channel_selection",
+                "left",
+                py_uma.NodeSettings(channel_selection=py_uma.ChannelSelection.LEFT),
+            ),
+            (
+                "channel_selection",
+                "right",
+                py_uma.NodeSettings(channel_selection=py_uma.ChannelSelection.RIGHT),
+            ),
+            (
+                "clock_sync",
+                "beatlock_float",
+                py_uma.NodeSettings(clock_sync=py_uma.ClockSyncMode.BEATLOCK_FLOAT),
+            ),
+            ("latency_ms", 50, py_uma.NodeSettings(latency_ms=50)),
+            ("latency_ms", 1270, py_uma.NodeSettings(latency_ms=1270)),
+        ):
+            with self.subTest(key=key, value=value):
+                self.client.set_settings.return_value = replace(
+                    SPEAKER, settings=expected
+                )
+                await self.player.set_option(key, value)
+                self.client.set_settings.assert_awaited_with(SPEAKER.node_id, expected)
+                self.assertEqual(self.options()[key], value)
+
+    async def test_roles_and_local_priorities(self):
+        # Leader owns latency, publishing follower owns codec, inputs stay local.
+        publisher = replace(
+            SPEAKER,
+            node_id=2,
+            role=py_uma.Role.FOLLOWER,
+            leader_id=1,
+            publisher_id=2,
+            sources=(replace(HTTP, priority=99),),
+        )
+        leader = replace(SPEAKER, role=py_uma.Role.LEADER, publisher_id=2)
+        nodes = {1: leader, 2: publisher}
+        self.client.get_node.side_effect = nodes.get
+        self.player.update_node(leader)
+        self.assertNotIn("group_codec", self.options())
+        self.assertIn("latency_ms", self.options())
+        self.assertEqual(self.options()["priority_3"], 1)
+        self.client.set_source_priority.return_value = replace(
+            leader, sources=(replace(HTTP, priority=255),)
+        )
+        await self.player.set_option("priority_3", 255)
+        self.client.set_source_priority.assert_awaited_once_with(1, 3, 255)
+        self.assertEqual(self.options()["priority_3"], 255)
+        follower = UmaPlayer(self.player.provider, publisher)
+        keys = {o.key for o in follower.options}
+        self.assertIn("group_codec", keys)
+        self.assertNotIn("latency_ms", keys)
+        self.client.set_codec.return_value = replace(
+            publisher, codec=replace(CODEC, codec=py_uma.Codec.OPUS)
+        )
+        await follower.set_option("group_codec", "opus")
+        self.client.set_codec.assert_awaited_once_with(
+            2, replace(CODEC, codec=py_uma.Codec.OPUS)
+        )
+        # An edit sent from the old UI after the role changed must not go through.
+        nodes[2] = replace(publisher, publisher_id=1)
+        with self.assertRaises(PlayerCommandFailed):
+            await follower.set_option("opus_bitrate", 128)
+        self.assertEqual(self.client.set_codec.await_count, 1)
+
+    async def test_codec_edits_preserve_unrelated_values(self):
+        async def apply(node_id, codec):
+            await asyncio.sleep(0)
+            self.client.get_node.return_value = replace(SPEAKER, codec=codec)
+            return self.client.get_node.return_value
+
+        self.client.set_codec.side_effect = apply
+        await asyncio.gather(
+            self.player.set_option("opus_bitrate", 128),
+            self.player.set_option("opus_fallback", False),
+        )
+        self.assertEqual(
+            self.player.node.codec, replace(CODEC, bitrate_kbps=128, fallback=False)
+        )
+        self.assertIs(self.options()["opus_fallback"], False)
+
+    async def test_invalid_or_unavailable(self):
+        for key, value in (
+            ("priority_2", 0),
+            ("priority_3", -1),
+            ("priority_3", True),
+            ("latency_ms", 1271),
+            ("opus_bitrate", 63),
+            ("opus_fallback", 0),
+            ("clock_sync", "both"),
+            ("group_codec", "mp3"),
+            ("channel_selection", "stereo"),
+        ):
+            with (
+                self.subTest(key=key, value=value),
+                self.assertRaises(PlayerCommandFailed),
+            ):
+                await self.player.set_option(key, value)
+        self.client.set_settings.assert_not_awaited()
+        self.client.set_codec.assert_not_awaited()
+        self.client.set_source_priority.assert_not_awaited()
+        self.client.get_node.return_value = None
+        with self.assertRaises(PlayerUnavailableError):
+            await self.player.set_option("opus_bitrate", 128)

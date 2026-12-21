@@ -1,5 +1,6 @@
 """Music Assistant protocol state and native Uma commands."""
 
+import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, call
@@ -63,7 +64,20 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.client.speaker_info.return_value = py_uma.SpeakerInfo(
             player.node_id, "Uma Audio", "Uma One", (), (), 1
         )
+
+        async def samples(node_id):
+            yield Mock(values={"main_firmware_revision": "a1"})
+            yield Mock(
+                values={
+                    "main_firmware_revision": "a1",
+                    "audio_firmware_revision": "b2",
+                }
+            )
+
+        self.client.watch_speaker.side_effect = samples
         await player.on_attach(Mock())
+        await asyncio.sleep(0)
+        self.assertEqual(player.device_info.software_version, "ESP32 a1, STM32 b2")
         self.assertEqual(player.protocol_id, "uma_0000020000000001")
         self.assertEqual(player.device_info.mac_address, "02:00:00:00:00:01")
         self.assertEqual(player.device_info.model, "Uma One")
@@ -80,6 +94,30 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertEqual(entries[CONF_OUTPUT_CHANNELS].value, "stereo")
         self.assertTrue(entries[CONF_OUTPUT_CHANNELS].hidden)
         self.assertEqual(entries[CONF_ENABLE_ICY_METADATA].value, "disabled")
+
+    async def test_version_read_reconnect_and_detach(self) -> None:
+        cancelled = asyncio.Event()
+
+        async def stalled(node_id):
+            try:
+                yield Mock(values={"main_firmware_revision": "v1"})
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        player = self.kitchen
+        self.client.watch_speaker.side_effect = stalled
+        player.set_player(Mock())
+        await player.on_attach(player.player)
+        await asyncio.sleep(0)
+        self.assertEqual(player.device_info.software_version, "ESP32 v1")
+        player.update_node(replace(KITCHEN, availability=py_uma.Availability.OFFLINE))
+        player.update_node(KITCHEN)
+        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        self.assertEqual(self.client.watch_speaker.call_count, 2)
+        cancelled.clear()
+        await player.on_detach()
+        self.assertTrue(cancelled.is_set())
 
     async def test_group_changes_and_individual_controls(self) -> None:
         self.client.join.return_value = py_uma.GroupChange(FOLLOWER, LEADER)
@@ -261,6 +299,10 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.client.get_node.side_effect = nodes.get
         self.client.active_source.return_value = usb
         self.kitchen.update_node(leader)
+        self.assertTrue(self.kitchen.source_list[0].is_input)
+        self.assertEqual(
+            self.kitchen.source_list[0].owner_player_id, self.hall.protocol_id
+        )
         await self.kitchen.next_track()
         await self.kitchen.previous_track()
         self.assertEqual(
@@ -305,6 +347,8 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertEqual(player.active_source, player.source_list[0].id)
         self.assertTrue(player.source_list[0].can_next_previous)
         self.assertTrue(player.source_list[0].passive)
+        self.assertTrue(player.source_list[0].is_input)
+        self.assertIsNone(player.source_list[0].owner_player_id)
         await player.next_track()
         await player.previous_track()
         self.assertEqual(

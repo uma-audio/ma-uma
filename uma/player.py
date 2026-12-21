@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -13,12 +15,20 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
-from music_assistant_models.enums import ContentType, PlaybackState, PlayerFeature
+from music_assistant_models.enums import (
+    ContentType,
+    ImageType,
+    PlaybackState,
+    PlayerFeature,
+)
 from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
+from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.player import DeviceInfo, PlayerMedia, PlayerSource
 
 from . import py_uma
+from .artwork import Cover, inline_cover
 from .media import UmaMedia
+from .options import SOURCE_NAMES, player_options, write_option
 from .py_uma import (
     Availability,
     MediaState,
@@ -36,12 +46,12 @@ if TYPE_CHECKING:
 
     from music_assistant.models.player import Player
     from music_assistant_models.config_entries import ConfigEntry
+    from music_assistant_models.player import PlayerOptionValueType
 
     from .provider import UmaProvider
     from .py_uma import GroupChange, NodeSnapshot, Source
 
 
-_SOURCE_NAMES = {"usb": "USB", "http": "HTTP", "bluetooth": "Bluetooth"}
 _PLAY_PAUSE = SourceCapability.PLAY | SourceCapability.PAUSE
 _SKIP = SourceCapability.NEXT | SourceCapability.PREVIOUS
 
@@ -73,6 +83,8 @@ class UmaPlayer(PlayerProtocol):
         super().__init__(provider, protocol_id(node.node_id))
         self.node_id = node.node_id
         self.client = provider.client
+        self._option_lock = asyncio.Lock()
+        self._version_task: asyncio.Task[None] | None = None
         self.media = UmaMedia(self.mass, self.client, self.node_id, self.protocol_id)
         self._attr_device_info = DeviceInfo(
             manufacturer="Uma Audio", model="Uma speaker"
@@ -88,6 +100,7 @@ class UmaPlayer(PlayerProtocol):
             PlayerFeature.PLAY_ANNOUNCEMENT,
             PlayerFeature.VOLUME_SET,
             PlayerFeature.VOLUME_MUTE,
+            PlayerFeature.OPTIONS,
             PlayerFeature.SET_MEMBERS,
             PlayerFeature.NEXT_PREVIOUS,
         }
@@ -125,8 +138,40 @@ class UmaPlayer(PlayerProtocol):
             return
         self._attr_device_info.model = info.model
         self._attr_device_info.manufacturer = info.manufacturer
+        self._refresh_versions()
+
+    def _refresh_versions(self) -> None:
+        if self._version_task:
+            self._version_task.cancel()
+        self._attr_device_info.software_version = None
+        self._version_task = asyncio.create_task(self._read_versions())
+
+    async def _read_versions(self) -> None:
+        """Read a short sample on connection without holding up discovery."""
+        try:
+            async with (
+                asyncio.timeout(5),
+                aclosing(self.client.watch_speaker(self.node_id)) as samples,
+            ):
+                async for sample in samples:
+                    main = sample.values.get("main_firmware_revision")
+                    audio = sample.values.get("audio_firmware_revision")
+                    versions = [f"ESP32 {main}"] if main else []
+                    if audio:
+                        versions.append(f"STM32 {audio}")
+                    if versions:
+                        self._attr_device_info.software_version = ", ".join(versions)
+                        self.update_state()
+                    if main and audio:
+                        break
+        except (UmaError, OSError) as err:
+            self.logger.debug("Could not read firmware for %s: %s", self.name, err)
 
     async def on_detach(self) -> None:
+        if task := self._version_task:
+            self._version_task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         try:
             await self.media.close()
         except (UmaError, OSError) as err:
@@ -138,6 +183,12 @@ class UmaPlayer(PlayerProtocol):
     def update_node(self, node: NodeSnapshot) -> None:
         """Publish speaker updates from discovery or a confirmed command."""
         if node != self.node or self._publisher_inputs(node) != self._inputs:
+            if (
+                self.player
+                and node.availability is Availability.ONLINE
+                and not self.available
+            ):
+                self._refresh_versions()
             self._apply_node(node)
             self.update_state()
 
@@ -183,6 +234,17 @@ class UmaPlayer(PlayerProtocol):
     async def ungroup(self) -> None:
         """Leave as a follower or dissolve the group as its leader."""
         self._apply_group(await _command(self.client.leave(self.node_id)))
+
+    async def set_option(
+        self, option_key: str, option_value: PlayerOptionValueType
+    ) -> None:
+        # Conductor replaces all codec fields in one command. Serialize edits
+        # through confirmed readback to preserve concurrent slider changes.
+        async with self._option_lock:
+            node = await _command(
+                write_option(self.client, self.node_id, option_key, option_value)
+            )
+            self.update_node(node)
 
     async def volume_set(self, volume_level: int) -> None:
         node = await _command(
@@ -318,6 +380,10 @@ class UmaPlayer(PlayerProtocol):
             round(node.volume.level * 100) if node.volume else None
         )
         self._attr_volume_muted = node.volume.muted if node.volume else None
+        options = player_options(node) if self.available else []
+        if options != self._attr_options:
+            self._attr_options = options
+            self.invalidate_cache()
         self._attr_group_members = []
         if self.available and node.role is Role.LEADER and node.members:
             self._attr_group_members = [
@@ -333,24 +399,32 @@ class UmaPlayer(PlayerProtocol):
 
     def _publisher_inputs(
         self, node: NodeSnapshot
-    ) -> tuple[tuple[Source, ...], int | None, Source | None]:
-        """A remote publisher's inputs can change without a new leader snapshot."""
+    ) -> tuple[tuple[Source, ...], int | None, Source | None, Cover | None]:
+        """A remote publisher's inputs and artwork can change independently."""
+        publisher = node
         if node.publisher_id and node.publisher_id != node.node_id:
             publisher = self.client.get_node(node.publisher_id)
             if not publisher or publisher.availability is not Availability.ONLINE:
-                return (), None, None
-            node = publisher
-        return (
-            node.sources or (),
-            node.selected_source_id,
-            self.client.active_source(self.node_id),
-        )
+                return (), None, None, None
+        verified = self.client.active_source(self.node_id)
+        cover = inline_cover(publisher)
+        if (
+            cover
+            and publisher is not node
+            and (
+                cover.instance != node.publisher_instance
+                or not verified
+                or verified.source_id != cover.source
+            )
+        ):
+            cover = None
+        return publisher.sources or (), publisher.selected_source_id, verified, cover
 
     def _apply_source(self, node: NodeSnapshot, *, music_ended: bool = False) -> None:
         """NowPlaying refers to the publisher, whose inputs are local to it."""
         track = node.now_playing or py_uma.NowPlaying(py_uma.PlaybackState.STOPPED)
         publisher_id = node.publisher_id or node.node_id
-        sources, selected, verified = self._inputs
+        sources, selected, verified, cover = self._inputs
         source_id = node.publisher_source or track.source_id or selected
         self._attr_source_list = []
         active = None
@@ -358,8 +432,12 @@ class UmaPlayer(PlayerProtocol):
             caps = source.capabilities
             entry = PlayerSource(
                 id=f"uma://{publisher_id:016x}/{source.source_id}",
-                name=_SOURCE_NAMES.get(source.name, source.name),
+                name=SOURCE_NAMES.get(source.name, source.name),
                 passive=True,
+                is_input=source.name in ("usb", "bluetooth"),
+                owner_player_id=protocol_id(publisher_id)
+                if publisher_id != self.node_id
+                else None,
                 can_play_pause=_PLAY_PAUSE in caps,
                 can_next_previous=source == verified and _SKIP in caps,
             )
@@ -378,13 +456,20 @@ class UmaPlayer(PlayerProtocol):
             self._set_playback(PlaybackState.IDLE)
             return
         uri = active.id if active else f"uma://{publisher_id:016x}/{source_id or 0}"
+        image_url = track.artwork.url if track.artwork else None
+        if not image_url and cover and cover.source == source_id:
+            image_url = self.mass.metadata.get_image_url(
+                MediaItemImage(
+                    type=ImageType.THUMB, path=cover.path, provider=self.provider_id
+                )
+            )
         media = PlayerMedia(
             uri=uri,
             source_id=uri,
             title=track.title or (active.name if active else None),
             artist=track.artist,
             album=track.album,
-            image_url=track.artwork.url if track.artwork else None,
+            image_url=image_url,
             duration=track.duration_ms / 1000
             if track.duration_ms is not None
             else None,

@@ -17,6 +17,27 @@ v3 and control v1. Keep speakers and server on a trusted network. Speakers
 fetch audio from Music Assistant's stream server, so its base URL must be
 reachable from each speaker.
 
+## Player options
+
+- To hear stereo across two grouped speakers, set **Speaker channel** to
+  **Left** on one and **Right** on the other. The selection stays on each
+  speaker after ungrouping. Set both back to **Mono** for full mixes.
+- Set input priorities on the speaker with the input. Higher numbers win
+  among ready inputs. Bluetooth and USB default to 10, HTTP to 1. HTTP
+  includes Music Assistant and other network music. A custom group input
+  order overrides these priorities.
+- Set **Group latency** (50–1270 ms) on the leader or a standalone speaker.
+  A change takes effect on the next segment. Each speaker can prefer
+  BeatLock Fixed or Float for clock synchronization.
+- Choose FLAC or Opus on the speaker sending audio to the group. You can
+  adjust the Opus bitrate and allow fallback from FLAC to Opus. These
+  settings affect the audio between speakers. Music Assistant still sends
+  stereo FLAC or WAV.
+
+Music Assistant shows the speaker supplying a remote input and can load
+Bluetooth cover art when the phone provides it. Device information includes
+the available ESP32 and STM32 firmware versions.
+
 ## Enable DEV SERVER on Home Assistant OS
 
 1. In the Home Assistant app store, add `https://github.com/music-assistant/home-assistant-addon`
