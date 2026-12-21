@@ -36,6 +36,7 @@ from . import py_uma
 from .artwork import Cover, inline_cover
 from .bluetooth import BluetoothSettings
 from .device import device_command
+from .group_inputs import GROUP_INPUT, GroupInputs
 from .media import UmaMedia
 from .options import SOURCE_NAMES, player_options, write_option
 from .py_uma import (
@@ -56,7 +57,7 @@ if TYPE_CHECKING:
     from music_assistant.models.player import Player
     from music_assistant.models.setup_flow import SetupSession
     from music_assistant_models.config_entries import ConfigActionResult
-    from music_assistant_models.player import PlayerOptionValueType
+    from music_assistant_models.player import PlayerOption, PlayerOptionValueType
 
     from .provider import UmaProvider
     from .py_uma import GroupChange, NodeSnapshot, Source
@@ -116,6 +117,7 @@ class UmaPlayer(PlayerProtocol):
             PlayerFeature.NEXT_PREVIOUS,
         }
         self._attr_can_group_with = {provider.instance_id}
+        self.group_inputs = GroupInputs(self.client, self.node_id, self._group_option)
         self._apply_node(node)
 
     @property
@@ -237,6 +239,7 @@ class UmaPlayer(PlayerProtocol):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self.bluetooth.clear()
+        self.group_inputs.clear()
         try:
             await self.media.close()
         except (UmaError, OSError) as err:
@@ -306,10 +309,22 @@ class UmaPlayer(PlayerProtocol):
         # Conductor replaces all codec fields in one command. Serialize edits
         # through confirmed readback to preserve concurrent slider changes.
         async with self._option_lock:
+            if option_key == GROUP_INPUT:
+                if not isinstance(option_value, str):
+                    raise PlayerCommandFailed("Unknown Uma group input")
+                await _command(self.group_inputs.prefer(option_value))
+                return
             node = await _command(
                 write_option(self.client, self.node_id, option_key, option_value)
             )
             self.update_node(node)
+
+    def _group_option(self, option: PlayerOption | None) -> None:
+        self._attr_options = [o for o in self._attr_options if o.key != GROUP_INPUT]
+        if option:
+            self._attr_options.append(option)
+        self.invalidate_cache()
+        self.update_state()
 
     async def volume_set(self, volume_level: int) -> None:
         node = await _command(
@@ -446,9 +461,12 @@ class UmaPlayer(PlayerProtocol):
         )
         self._attr_volume_muted = node.volume.muted if node.volume else None
         options = player_options(node) if self.available else []
+        # Input order arrives on a separate topic from regular node state.
+        options.extend(o for o in self._attr_options if o.key == GROUP_INPUT)
         if options != self._attr_options:
             self._attr_options = options
             self.invalidate_cache()
+        previous_group = self._attr_group_members
         self._attr_group_members = []
         if self.available and node.role is Role.LEADER and node.members:
             self._attr_group_members = [
@@ -462,6 +480,8 @@ class UmaPlayer(PlayerProtocol):
             self._apply_source(node)
         elif self.playback_state is PlaybackState.IDLE:
             self._apply_music()
+        if previous_group != self._attr_group_members:
+            self.group_inputs.clear()
 
     def _publisher_inputs(
         self, node: NodeSnapshot

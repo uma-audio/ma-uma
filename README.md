@@ -38,6 +38,21 @@ Music Assistant shows the speaker supplying a remote input and can load
 Bluetooth cover art when the phone provides it. Device information includes
 the available ESP32 and STM32 firmware versions.
 
+## Choose the preferred input for a group
+
+Open the group leader's player options and choose **Preferred group input**.
+Each choice names the room and input. For example, choose **Hall · USB** to
+give that input priority whenever it has audio ready. Selecting an idle input
+leaves playback on a ready source.
+
+The list shows the group's priority order. Each selection moves one input
+to the top and keeps the others in order. Choose **Use speaker priorities**
+to restore each speaker's own settings. The leader saves the override until
+you reset it or dissolve the group.
+
+The option appears once the leader reports every member's inputs. If someone
+changes the group while you edit it, check the refreshed list and try again.
+
 ## Enable DEV SERVER on Home Assistant OS
 
 1. In the Home Assistant app store, add `https://github.com/music-assistant/home-assistant-addon`
