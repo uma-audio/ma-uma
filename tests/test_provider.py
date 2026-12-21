@@ -14,6 +14,7 @@ from music_assistant_models.enums import ProviderFeature, ProviderType
 from music_assistant_models.provider import ProviderManifest
 
 import uma
+from uma import py_uma
 from uma.player import UmaPlayer, protocol_id
 from uma.py_uma import Availability, Endpoint, NodeSnapshot, Role, UmaClient
 
@@ -128,6 +129,73 @@ class TestUma(IsolatedAsyncioTestCase):
         await self.provider.unload()
         self.assertTrue(stopped.is_set())
         self.client.__aexit__.assert_awaited_once()
+
+    async def test_bluetooth_artwork_follows_the_publisher(self) -> None:
+        art = py_uma.Artwork(42, size=6, content_type="image/jpeg")
+        track = py_uma.NowPlaying(
+            py_uma.PlaybackState.PLAYING, source_id=2, title="Song"
+        )
+        bluetooth = py_uma.Source(
+            2,
+            "bluetooth",
+            py_uma.SourceKind.BLUETOOTH,
+            10,
+            True,
+            py_uma.SourceCapability.ARTWORK,
+        )
+        leader = replace(
+            SPEAKER,
+            role=Role.LEADER,
+            publisher_id=2,
+            publisher_source=2,
+            publisher_instance=9,
+            now_playing=track,
+        )
+        publisher = replace(
+            leader,
+            node_id=2,
+            role=Role.FOLLOWER,
+            leader_id=leader.node_id,
+            sources=(bluetooth,),
+            now_playing=replace(track, artwork=art),
+        )
+        self.mass.metadata = Mock()
+        self.mass.metadata.get_image_url.side_effect = lambda image: (
+            f"http://ma/{image.path}"
+        )
+        self.client.active_source.return_value = bluetooth
+        self.client.get_node.return_value = publisher
+        self.client.nodes.return_value = (leader, publisher)
+        await self.provider.discover_players()
+        player = self.protocols[protocol_id(leader.node_id)]
+        owner = self.protocols[protocol_id(2)]
+        self.assertEqual(player.source_list[0].owner_player_id, owner.protocol_id)
+        self.assertEqual(player.current_media.image_url, owner.current_media.image_url)
+        image = self.mass.metadata.get_image_url.call_args.args[0]
+        self.assertFalse(image.remotely_accessible)
+        self.assertEqual(image.provider, self.provider.instance_id)
+        self.client.fetch_artwork.assert_not_awaited()
+        self.assertIsNone(await self.provider.resolve_image("unknown"))
+        self.client.fetch_artwork.return_value = b"cover!"
+        self.assertEqual(await self.provider.resolve_image(image.path), b"cover!")
+        self.client.fetch_artwork.assert_awaited_once_with(2, 2, art)
+
+        # A publisher can replace its cover without the leader sending new state.
+        new = replace(
+            publisher, now_playing=replace(track, artwork=replace(art, revision=43))
+        )
+        self.client.get_node.return_value = new
+        self.assertIsNone(await self.provider.resolve_image(image.path))
+        self.client.nodes.return_value = (leader, new)
+        await self.provider.discover_players()
+        self.assertNotEqual(player.current_media.image_url, f"http://ma/{image.path}")
+        self.assertEqual(player.current_media.image_url, owner.current_media.image_url)
+        updated = self.mass.metadata.get_image_url.call_args.args[0]
+        self.client.fetch_artwork.side_effect = py_uma.NodeUnavailable(2)
+        self.assertIsNone(await self.provider.resolve_image(updated.path))
+        self.client.get_node.return_value = replace(new, publisher_instance=10)
+        player.update_node(leader)
+        self.assertIsNone(player.current_media.image_url)
 
     async def test_failed_registration_does_not_block_other_rooms(self) -> None:
         other = replace(SPEAKER, node_id=42)

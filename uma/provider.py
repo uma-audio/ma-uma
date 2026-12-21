@@ -10,8 +10,9 @@ from uuid import UUID
 from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
 from music_assistant.models.player_provider import PlayerProvider
 
+from .artwork import inline_cover
 from .player import UmaPlayer, protocol_id
-from .py_uma import Availability, Endpoint, UmaClient
+from .py_uma import Availability, Endpoint, UmaClient, UmaError
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry
@@ -76,6 +77,22 @@ class UmaProvider(PlayerProvider):
                 except Exception:
                     # A failed attachment must not stop updates for other rooms.
                     self.logger.exception("Could not update Uma speaker %s", identifier)
+
+    async def resolve_image(self, path: str) -> bytes | None:
+        """Resolve only a current publisher's cover. MA caches the bytes by path."""
+        for node in self.client.nodes():
+            if not (cover := inline_cover(node)) or cover.path != path:
+                continue
+            try:
+                data = await self.client.fetch_artwork(
+                    node.node_id, cover.source, cover.artwork
+                )
+            except UmaError, OSError, ValueError:
+                return None
+            if inline_cover(self.client.get_node(node.node_id)) == cover:
+                return data
+            break
+        return None
 
     async def unload(self, is_removed: bool = False) -> None:
         """Stop discovery after MA has detached the individual protocols."""
