@@ -1,0 +1,12 @@
+{
+  "type": "player",
+  "domain": "uma",
+  "name": "Uma",
+  "stage": "alpha",
+  "description": "Player provider for Uma speakers. This early build loads without discovering or controlling speakers.",
+  "codeowners": ["@ClemensElflein"],
+  "requirements": [],
+  "documentation": "https://github.com/uma-audio/ma-uma#readme",
+  "support_url": "https://github.com/uma-audio/ma-uma/issues",
+  "multi_instance": false
+}
