@@ -27,6 +27,7 @@ from music_assistant_models.player import DeviceInfo, PlayerMedia, PlayerSource
 
 from . import py_uma
 from .artwork import Cover, inline_cover
+from .bluetooth import BluetoothSettings
 from .media import UmaMedia
 from .options import SOURCE_NAMES, player_options, write_option
 from .py_uma import (
@@ -45,7 +46,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable
 
     from music_assistant.models.player import Player
-    from music_assistant_models.config_entries import ConfigEntry
+    from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry
     from music_assistant_models.player import PlayerOptionValueType
 
     from .provider import UmaProvider
@@ -85,6 +86,7 @@ class UmaPlayer(PlayerProtocol):
         self.client = provider.client
         self._option_lock = asyncio.Lock()
         self._version_task: asyncio.Task[None] | None = None
+        self.bluetooth = BluetoothSettings(self.client, self.node_id)
         self.media = UmaMedia(self.mass, self.client, self.node_id, self.protocol_id)
         self._attr_device_info = DeviceInfo(
             manufacturer="Uma Audio", model="Uma speaker"
@@ -127,7 +129,15 @@ class UmaPlayer(PlayerProtocol):
         return [
             replace(CONF_ENTRY_OUTPUT_CHANNELS, value="stereo", hidden=True),
             CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED,
+            *self.bluetooth.entries(),
         ]
+
+    async def handle_config_action(
+        self, action: str
+    ) -> list[ConfigEntry] | ConfigActionResult | None:
+        if (result := await self.bluetooth.handle(action)) is not None:
+            return result
+        return await super().handle_config_action(action)
 
     async def on_attach(self, player: Player) -> None:
         self._apply_node(self.node)
@@ -172,6 +182,7 @@ class UmaPlayer(PlayerProtocol):
             self._version_task = None
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        self.bluetooth.clear()
         try:
             await self.media.close()
         except (UmaError, OSError) as err:
@@ -391,6 +402,7 @@ class UmaPlayer(PlayerProtocol):
                 *(protocol_id(m.node_id) for m in node.members),
             ]
         if not self.available:
+            self.bluetooth.clear()
             self._set_playback(PlaybackState.IDLE)
         elif self.media.operation is None:
             self._apply_source(node)
