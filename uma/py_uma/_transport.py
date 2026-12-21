@@ -161,12 +161,6 @@ class AsyncTransport:
             del self._watches[key]
             self._client._unwatch_endpoint(key, generation)
 
-    def watch_generation(self, endpoint: Endpoint) -> int | None:
-        watch = self._watches.get((endpoint.host, endpoint.control_port))
-        if watch is not None and watch.endpoint == endpoint:
-            return watch.generation
-        return None
-
     def set_topics(self, endpoint: Endpoint, *, generation: int, topics: int) -> bool:
         """Change the requested mask on a current watch and retain its identity."""
         key = (endpoint.host, endpoint.control_port)

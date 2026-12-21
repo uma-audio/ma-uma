@@ -113,7 +113,7 @@ class Source:
     priority: int
     active: bool
     capabilities: SourceCapability
-    latency_ms: int | None = None
+    latency_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,18 +171,6 @@ class NodeSnapshot:
     publisher_instance: int | None = None
     publisher_source: int | None = None
     single_speaker: bool | None = None
-    audio_version: int | None = None
-
-    @property
-    def group_audio_version(self) -> int | None:
-        """Use the advertised version, or a complete local input report for manual peers."""
-        if self.audio_version is not None or not self.sources:
-            return self.audio_version
-        if all(source.latency_ms is not None for source in self.sources):
-            return 4
-        if all(source.latency_ms is None for source in self.sources):
-            return 3
-        return None
 
 
 @dataclass(frozen=True, slots=True)

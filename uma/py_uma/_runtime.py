@@ -153,7 +153,7 @@ async def open_runtime(config: ClientConfig, nodes: NodeDirectory) -> AsyncItera
         discovery = await stack.enter_async_context(
             open_discovery(config, nodes, transport, attach=player.attach)
         )
-        diagnostics = DiagnosticsController(transport, nodes, discovery.accepts)
+        diagnostics = DiagnosticsController(transport, nodes, discovery)
         stack.callback(diagnostics.close)
         yield Runtime(
             transport=transport,

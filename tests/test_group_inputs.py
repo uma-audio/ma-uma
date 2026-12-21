@@ -15,6 +15,7 @@ from uma.player import UmaPlayer
 from uma.py_uma import (
     AckStatus,
     Availability,
+    ChannelSelection,
     Endpoint,
     GroupMember,
     NodeSettings,
@@ -50,6 +51,7 @@ class TestGroupInputs(IsolatedAsyncioTestCase):
             1,
             endpoint=Endpoint("127.0.0.1"),
             role=Role.LEADER,
+            single_speaker=False,
             availability=Availability.ONLINE,
             members=(GroupMember(2),),
         )
@@ -73,14 +75,17 @@ class TestGroupInputs(IsolatedAsyncioTestCase):
         self.send(1)
         before = self.player.options[0]
         self.player.update_node(
-            replace(self.player.node, settings=NodeSettings(latency_ms=150))
+            replace(
+                self.player.node,
+                settings=NodeSettings(channel_selection=ChannelSelection.LEFT),
+            )
         )
         self.assertIn(before, self.player.options)
-        self.assertIn("latency_ms", {o.key for o in self.player.options})
+        self.assertIn("channel_selection", {o.key for o in self.player.options})
         self.send(2, custom=True, revision=13)
         self.assertEqual(len(self.player.options), 2)
         self.player.group_inputs.clear()
-        self.assertEqual([o.key for o in self.player.options], ["latency_ms"])
+        self.assertEqual([o.key for o in self.player.options], ["channel_selection"])
 
     async def test_complete_order_duplicates_loss_and_wrap(self):
         self.send(0xFFFFFFFE, [KITCHEN])
@@ -206,7 +211,9 @@ class TestConductorGroupInputs(IsolatedAsyncioTestCase):
                 wire._send_subscribe(sub)
                 send.assert_called_once()
                 self.assertEqual(sub.topics, pb.TOPIC_GROUP)
-                wire._receive_sample(sub, 0x3C, 1, page(1), time.monotonic())
+                wire._receive_sample(
+                    sub, conductor.GROUP_INPUTS, 1, page(1), time.monotonic()
+                )
         await asyncio.sleep(0)
         on_page.assert_not_called()
 
@@ -252,7 +259,7 @@ class TestConductorGroupInputs(IsolatedAsyncioTestCase):
                     state = pb.State(
                         sequence=1,
                         revision=1,
-                        node=pb.Node(role=pb.ROLE_LEADER),
+                        node=pb.Node(role=pb.ROLE_LEADER, single_speaker=False),
                         group=pb.Group(followers=[pb.GroupMember(id=2)]),
                         sources=pb.Sources(),
                     )
@@ -282,8 +289,17 @@ class TestConductorGroupInputs(IsolatedAsyncioTestCase):
                         )
                         grant = await feed.wait_for_grant(timeout=1)
                         self.assertFalse(grant.denied)
-                        send(0x3C, page(25), sender=99)
-                        send(0x3C, page(1))
+                        send(conductor.GROUP_INPUTS, page(25), sender=99)
+                        wrong_version = conductor.HEADER.pack(
+                            conductor.MAGIC,
+                            conductor.AUDIO_VERSION,
+                            conductor.GROUP_INPUTS,
+                            0,
+                            0,
+                            1,
+                        )
+                        peer.sendto(wrong_version + page(25, revision=99), addr)
+                        send(conductor.GROUP_INPUTS, page(1))
                         await event.wait()
                         value = (
                             next(o for o in player.options if o.key == GROUP_INPUT)
@@ -303,7 +319,7 @@ class TestConductorGroupInputs(IsolatedAsyncioTestCase):
                             ),
                         )
                         send(
-                            0x3C,
+                            conductor.GROUP_INPUTS,
                             page(2, [HALL, KITCHEN, HTTP], custom=True, revision=13),
                         )
                         send(

@@ -72,7 +72,7 @@ def project_state(snapshot: NodeSnapshot, payload: bytes) -> NodeSnapshot:
                 source.priority,
                 source.active,
                 SourceCapability(source.capabilities),
-                source.latency_ms or None,
+                source.latency_ms,
             )
             for source in state.sources.sources
         )
@@ -103,11 +103,9 @@ def project_state(snapshot: NodeSnapshot, payload: bytes) -> NodeSnapshot:
         )
 
     node = state.node
-    # On audio v4 Node.latency_ms belongs to the publisher's running segment.
+    # Node.latency_ms belongs to the publisher's running segment.
     latencies = {source.latency_ms for source in sources or ()}
-    latency_ms = node.latency_ms or None
-    if snapshot.audio_version == 4 or latencies - {None}:
-        latency_ms = latencies.pop() if len(latencies) == 1 else None
+    latency_ms = latencies.pop() if len(latencies) == 1 else None
     role = Role.FOLLOWER if node.role == pb.ROLE_FOLLOWER else Role.LEADER
     if role is Role.LEADER and members == () and not node.single_speaker:
         role = Role.STANDALONE
@@ -125,7 +123,7 @@ def project_state(snapshot: NodeSnapshot, payload: bytes) -> NodeSnapshot:
         snapshot,
         role=role,
         leader_id=node.leader_id or None,
-        single_speaker=node.single_speaker if node.HasField("single_speaker") else None,
+        single_speaker=node.single_speaker,
         publisher_id=node.publisher_id or None,
         publisher_instance=node.publisher_instance or None,
         publisher_source=node.publisher_source or None,

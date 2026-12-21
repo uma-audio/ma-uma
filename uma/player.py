@@ -63,7 +63,6 @@ if TYPE_CHECKING:
     from .py_uma import GroupChange, NodeSnapshot, Source
 
 
-_PLAY_PAUSE = SourceCapability.PLAY | SourceCapability.PAUSE
 _SKIP = SourceCapability.NEXT | SourceCapability.PREVIOUS
 
 
@@ -265,7 +264,7 @@ class UmaPlayer(PlayerProtocol):
             self.available
             and self.node.role is Role.FOLLOWER
             and self.node.leader_id
-            and self.node.subscribed_to_leader is not False
+            and self.node.subscribed_to_leader is True
         ):
             return protocol_id(self.node.leader_id)
         return None
@@ -288,11 +287,17 @@ class UmaPlayer(PlayerProtocol):
             }
         return self._attr_supported_features
 
-    def _require_groupable(self) -> NodeSnapshot:
-        current = self.client.get_node(self.node_id) or self.node
-        if self.grouping_locked or current.single_speaker is True:
+    def _require_groupable(self) -> None:
+        current = self.client.get_node(self.node_id)
+        if (
+            current is None
+            or current.availability is not Availability.ONLINE
+            or current.role is None
+            or current.single_speaker is None
+        ):
+            raise PlayerUnavailableError("Uma speaker has no current group state")
+        if self.grouping_locked or current.single_speaker:
             raise PlayerCommandFailed("Separate the speakers in the Uma app first")
-        return current
 
     async def set_members(
         self,
@@ -300,24 +305,10 @@ class UmaPlayer(PlayerProtocol):
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
         """Change membership one speaker at a time, using confirmed topology."""
-        leader = self._require_groupable()
-        versions = {leader.group_audio_version}
+        self._require_groupable()
         for member_id in player_ids_to_add or ():
             if member_id != self.protocol_id:
-                member_node = self._member(member_id)._require_groupable()
-                versions.add(member_node.group_audio_version)
-        if (
-            player_ids_to_add
-            and leader.role is Role.LEADER
-            and self.protocol_id not in (player_ids_to_remove or ())
-        ):
-            for existing in leader.members or ():
-                if protocol_id(existing.node_id) in (player_ids_to_remove or ()):
-                    continue
-                if retained := self.client.get_node(existing.node_id):
-                    versions.add(retained.group_audio_version)
-        if len(versions - {None}) > 1:
-            raise PlayerCommandFailed("Group audio versions must match")
+                self._member(member_id)._require_groupable()
         if self.protocol_id in (player_ids_to_remove or ()):
             await self.ungroup()
         else:
@@ -420,15 +411,15 @@ class UmaPlayer(PlayerProtocol):
         node = self.client.get_node(self.node_id)
         if (
             node is None
+            or not node.publisher_id
+            or not node.publisher_instance
             or node.publisher_id != self.node.publisher_id
             or node.publisher_instance != self.node.publisher_instance
             or node.publisher_source != self.node.publisher_source
             or self.client.active_source(self.node_id) is None
         ):
             raise PlayerUnavailableError("Uma publisher changed or is unavailable")
-        await _command(
-            self.client.source_action(node.publisher_id or self.node_id, action)
-        )
+        await _command(self.client.source_action(node.publisher_id, action))
 
     @property
     def needs_poll(self) -> bool:
@@ -535,34 +526,40 @@ class UmaPlayer(PlayerProtocol):
 
     def _publisher_inputs(
         self, node: NodeSnapshot
-    ) -> tuple[tuple[Source, ...], int | None, Source | None, Cover | None]:
+    ) -> tuple[tuple[Source, ...], Source | None, Cover | None]:
         """A remote publisher's inputs and artwork can change independently."""
+        if not node.publisher_id or not node.publisher_instance:
+            return (), None, None
         publisher = node
-        if node.publisher_id and node.publisher_id != node.node_id:
+        if node.publisher_id != node.node_id:
             publisher = self.client.get_node(node.publisher_id)
-            if not publisher or publisher.availability is not Availability.ONLINE:
-                return (), None, None, None
+            if (
+                not publisher
+                or publisher.availability is not Availability.ONLINE
+                or publisher.publisher_id != node.publisher_id
+                or publisher.publisher_instance != node.publisher_instance
+            ):
+                return (), None, None
         verified = self.client.active_source(self.node_id)
         cover = inline_cover(publisher)
         if (
             cover
             and publisher is not node
-            and (
-                cover.instance != node.publisher_instance
-                or not verified
-                or verified.source_id != cover.source
-            )
+            and (not verified or verified.source_id != cover.source)
         ):
             cover = None
-        return publisher.sources or (), publisher.selected_source_id, verified, cover
+        return publisher.sources or (), verified, cover
 
     def _apply_source(self, node: NodeSnapshot, *, music_ended: bool = False) -> None:
         """NowPlaying refers to the publisher, whose inputs are local to it."""
-        track = node.now_playing or py_uma.NowPlaying(py_uma.PlaybackState.STOPPED)
-        publisher_id = node.publisher_id or node.node_id
-        sources, selected, verified, cover = self._inputs
-        source_id = node.publisher_source or track.source_id or selected
         self._attr_source_list = []
+        publisher_id = node.publisher_id
+        if not publisher_id or not node.publisher_instance:
+            self._set_playback(PlaybackState.IDLE)
+            return
+        track = node.now_playing or py_uma.NowPlaying(py_uma.PlaybackState.STOPPED)
+        sources, verified, cover = self._inputs
+        source_id = node.publisher_source or track.source_id
         active = None
         for source in sources:
             caps = source.capabilities
@@ -574,7 +571,7 @@ class UmaPlayer(PlayerProtocol):
                 owner_player_id=protocol_id(publisher_id)
                 if publisher_id != self.node_id and not self.grouping_locked
                 else None,
-                can_play_pause=_PLAY_PAUSE in caps,
+                can_play_pause=True,
                 can_next_previous=source == verified and _SKIP in caps,
             )
             self._attr_source_list.append(entry)

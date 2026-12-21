@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from zeroconf import IPVersion, NotRunningException, ServiceInfo, ServiceStateChange, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncZeroconf
 
+from . import conductor
 from ._nodes import NodeDirectory
 from ._runtime import ClientConfig
 from .errors import NodeUnavailable
@@ -54,7 +55,12 @@ class _Candidate:
     endpoint: Endpoint
     node_id: NodeId | None
     name: str | None = None
-    audio_version: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Service:
+    candidates: tuple[_Candidate, ...] = ()
+    rejected: bool = False
 
 
 @dataclass(slots=True)
@@ -65,12 +71,12 @@ class _Watch:
     candidate: _Candidate | None
     name: str | None
     announced_name: str | None
-    audio_version: int | None
     node_id: NodeId | None = None
     availability: Availability = Availability.UNKNOWN
     epoch: int | None = None
     accepted: bool = False
     ready: bool = False
+    state_topics: int = 0
 
 
 type _Address = tuple[str, int]
@@ -80,38 +86,44 @@ def _address(endpoint: Endpoint) -> _Address:
     return endpoint.host, endpoint.control_port
 
 
-def _service_candidates(info: ServiceInfo) -> tuple[_Candidate, ...] | None:
+def _service(info: ServiceInfo) -> _Service:
     properties: dict[bytes, bytes | None] = {}
     for key, value in info.properties.items():
-        properties.setdefault(key.lower(), value)
+        key = key.lower()
+        if key in (b"v", b"cv") and key in properties and properties[key] != value:
+            properties[key] = None
+        else:
+            properties.setdefault(key, value)
 
     identity = properties.get(b"id")
     control = properties.get(b"ctl")
-    version = properties.get(b"v")
     if (
-        version not in (b"3", b"4")
-        or properties.get(b"cv") != b"1"
-        or identity is None
+        identity is None
         or re.fullmatch(rb"[0-9a-fA-F]{16}", identity) is None
         or control is None
         or re.fullmatch(rb"[0-9]{1,5}", control) is None
     ):
-        return None
+        return _Service(rejected=True)
 
     node_id = int(identity, 16)
     control_port = int(control)
     if not node_id or not 1 <= control_port <= 65535:
-        return None
+        return _Service(rejected=True)
 
     audio_port = info.port
     if audio_port is not None and not 1 <= audio_port <= 65535:
         audio_port = None
 
     name = info.name[: -len(_SERVICE_TYPE) - 1]
-    return tuple(
-        _Candidate(Endpoint(host, control_port, audio_port), node_id, name, int(version))
+    candidates = tuple(
+        _Candidate(Endpoint(host, control_port, audio_port), node_id, name)
         for host in dict.fromkeys(info.parsed_addresses(IPVersion.V4Only))
     )
+    rejected = (
+        properties.get(b"v") != str(conductor.AUDIO_VERSION).encode()
+        or properties.get(b"cv") != str(conductor.VERSION).encode()
+    )
+    return _Service(candidates, rejected)
 
 
 async def _manual_candidates(endpoint: Endpoint, node_id: NodeId | None) -> tuple[_Candidate, ...]:
@@ -155,7 +167,7 @@ class DiscoveryRegistry:
         self._closed = False
         self._tasks: set[asyncio.Task[Any]] = set()
         self._lookups: dict[str, asyncio.Task[None]] = {}
-        self._services: dict[str, tuple[_Candidate, ...]] = {}
+        self._services: dict[str, _Service] = {}
         self._manual: dict[object, tuple[_Candidate, ...]] = {}
         self._watches: dict[_Address, _Watch] = {}
         self._routes: dict[NodeId, _Watch] = {}
@@ -226,7 +238,7 @@ class DiscoveryRegistry:
             self._services.pop(key, None)
         else:
             # Invalidate any pending binding from the old DNS generation now.
-            self._services.setdefault(key, ())
+            self._services.setdefault(key, _Service())
             self._lookups[key] = self._start_task(self._resolve_service(service_type, name, key))
         self._reconcile()
 
@@ -236,20 +248,20 @@ class DiscoveryRegistry:
         await asyncio.sleep(0)
         assert self._zeroconf is not None
 
-        async def resolve() -> tuple[_Candidate, ...] | None:
+        async def resolve() -> _Service:
             assert self._zeroconf is not None
             info = await self._zeroconf.async_get_service_info(service_type, name)
-            return () if info is None else _service_candidates(info)
+            return _Service() if info is None else _service(info)
 
         try:
-            candidates = await self._on_zeroconf_loop(resolve)
+            service = await self._on_zeroconf_loop(resolve)
             if not self._closed and self._lookups.get(key) is asyncio.current_task():
                 self._lookups.pop(key)
                 previous = self._services[key]
-                self._services[key] = candidates or ()
+                self._services[key] = service
                 rejected: set[_Address] = set()
-                if candidates is None:
-                    rejected.update(_address(c.endpoint) for c in previous)
+                if service.rejected:
+                    rejected.update(_address(c.endpoint) for c in previous.candidates)
                     # A goodbye kept its verified route alive. A later incompatible
                     # record for that same service withdraws that remaining claim.
                     rejected.update(
@@ -266,7 +278,7 @@ class DiscoveryRegistry:
             if self._lookups.get(key) is asyncio.current_task():
                 self._lookups.pop(key)
                 if not self._closed:
-                    self._services[key] = ()
+                    self._services[key] = _Service()
                     self._reconcile()
 
     def _retire(self, address: _Address, watch: _Watch) -> None:
@@ -279,17 +291,34 @@ class DiscoveryRegistry:
 
     def _reconcile(self, rejected: Collection[_Address] = ()) -> None:
         desired: dict[_Address, list[_Candidate]] = {}
-        for key, records in self._services.items():
-            for candidate in records:
-                if key not in self._lookups or self._is_verified(candidate):
-                    desired.setdefault(_address(candidate.endpoint), []).append(candidate)
+        blocked: dict[_Address, set[NodeId]] = {}
+        for key, service in self._services.items():
+            for candidate in service.candidates:
+                address = _address(candidate.endpoint)
+                if service.rejected:
+                    assert candidate.node_id is not None
+                    blocked.setdefault(address, set()).add(candidate.node_id)
+                elif key not in self._lookups or self._is_verified(candidate):
+                    desired.setdefault(address, []).append(candidate)
         for records in self._manual.values():
             for candidate in records:
                 desired.setdefault(_address(candidate.endpoint), []).append(candidate)
+        # A manual entry or alias cannot override a version mismatch for the same peer.
+        for address, node_ids in blocked.items():
+            remaining = [
+                candidate
+                for candidate in desired.get(address, ())
+                if candidate.node_id is not None and candidate.node_id not in node_ids
+            ]
+            if remaining:
+                desired[address] = remaining
+            else:
+                desired.pop(address, None)
         for address, existing in tuple(self._watches.items()):
             if address not in desired:
                 if (
                     address not in rejected
+                    and existing.node_id not in blocked.get(address, set())
                     and existing.announced_name is not None
                     and existing.node_id is not None
                 ):
@@ -320,14 +349,12 @@ class DiscoveryRegistry:
                     selected,
                     selected.name,
                     selected.name,
-                    selected.audio_version,
                 )
             else:
                 if selected.name is not None:
                     if watch.announced_name != selected.name:
                         watch.name = selected.name
                     watch.announced_name = selected.name
-                    watch.audio_version = selected.audio_version
                 watch.candidate = selected
         self._refresh_routes()
 
@@ -343,7 +370,7 @@ class DiscoveryRegistry:
             routes[node_id] = max(
                 watches,
                 key=lambda watch: (
-                    watch.availability is Availability.ONLINE,
+                    watch.ready and watch.availability is Availability.ONLINE,
                     watch.candidate is not None,
                     watch is old,
                 ),
@@ -357,13 +384,19 @@ class DiscoveryRegistry:
                     if snapshot is not None:
                         self._nodes.publish(replace(snapshot, availability=Availability.STALE))
         for node_id, watch in routes.items():
-            self._nodes.bind(node_id, watch.endpoint)
             snapshot = self._nodes.lookup(node_id) or NodeSnapshot(node_id)
+            if not watch.ready:
+                self._nodes.unbind(node_id, watch.endpoint)
+                if snapshot.availability is Availability.ONLINE:
+                    self._nodes.publish(replace(snapshot, availability=Availability.STALE))
+                continue
+            self._nodes.bind(node_id, watch.endpoint)
+            if not watch.state_topics or watch is not self._routes.get(node_id):
+                snapshot = NodeSnapshot(node_id)
             self._nodes.publish(
                 replace(
                     snapshot,
                     endpoint=watch.endpoint,
-                    audio_version=watch.audio_version,
                     availability=watch.availability,
                     name=watch.name if watch.name is not None else snapshot.name,
                 )
@@ -389,11 +422,16 @@ class DiscoveryRegistry:
         )
 
     def current_watch(self, node_id: NodeId) -> tuple[int, int] | None:
-        """Return the generation and epoch of the accepted route."""
+        """Return the generation and epoch ready for commands."""
         watch = self._routes.get(node_id)
-        if watch is None or not watch.accepted or watch.epoch is None:
+        if watch is None or not watch.ready or watch.epoch is None:
             return None
         return watch.generation, watch.epoch
+
+    def diagnostic_route(self, node_id: NodeId) -> tuple[Endpoint, int] | None:
+        """Keep diagnostic topic requests on the watch while waiting for State."""
+        watch = self._routes.get(node_id)
+        return (watch.endpoint, watch.generation) if watch is not None else None
 
     def _update(self, update: DiscoveryUpdate) -> None:
         if self._closed or update.node_id is None:
@@ -412,15 +450,15 @@ class DiscoveryRegistry:
 
         if update.kind == "grant" and getattr(update, "status", None) == "accepted":
             first_grant = watch.node_id is None
-            if watch.epoch != update.epoch:
-                watch.ready = False
+            topics = getattr(update, "topics", None)
+            state_topics = _CORE_TOPICS if topics is None else topics & _CORE_TOPICS
+            if not watch.accepted or watch.epoch != update.epoch or watch.state_topics != state_topics:
+                watch.ready = not state_topics
+            watch.state_topics = state_topics
             watch.epoch = update.epoch
             watch.node_id = update.node_id
             watch.accepted = True
             watch.availability = Availability.ONLINE
-            topics = getattr(update, "topics", None)
-            if topics is not None and not topics & _CORE_TOPICS:
-                watch.ready = True
             if first_grant:
                 # A newly verified sender displaces last-known peers at this socket.
                 for previous in self._nodes.snapshots():

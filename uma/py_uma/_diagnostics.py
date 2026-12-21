@@ -11,6 +11,7 @@ from math import isfinite
 from types import MappingProxyType
 
 from . import conductor
+from ._discovery import DiscoveryRegistry
 from ._nodes import NodeDirectory
 from ._transport import AsyncTransport, GrantUpdate, LivenessUpdate, SampleUpdate, TransportUpdate
 from .diagnostics import (
@@ -30,7 +31,6 @@ from .diagnostics import (
     MonitorSample,
     MonitorTask,
 )
-from .errors import NodeUnavailable, UnknownNode
 from .models import Artwork, Availability, Endpoint, NodeId
 
 _HISTORY_LIMIT = 256
@@ -156,11 +156,11 @@ class _Lease:
 class DiagnosticsController:
     def __init__(
         self, transport: AsyncTransport, nodes: NodeDirectory,
-        accepts: Callable[[TransportUpdate], bool],
+        discovery: DiscoveryRegistry,
     ) -> None:
         self._transport = transport
         self._nodes = nodes
-        self._accepts = accepts
+        self._discovery = discovery
         self._feeds: dict[NodeId, _Feed] = {}
         self._detach = transport.subscribe(self._update)
 
@@ -211,13 +211,7 @@ class DiagnosticsController:
         self._transport.set_topics(endpoint, generation=generation, topics=conductor.STATE_TOPICS | topics)
 
     def _sync_route(self, node_id: NodeId, feed: _Feed) -> bool:
-        try:
-            endpoint = self._nodes.resolve(node_id)
-        except (NodeUnavailable, UnknownNode):
-            route = None
-        else:
-            generation = self._transport.watch_generation(endpoint)
-            route = (endpoint, generation) if generation is not None else None
+        route = self._discovery.diagnostic_route(node_id)
         if feed.route != route:
             feed.route = route
             feed.epoch = None
@@ -246,7 +240,7 @@ class DiagnosticsController:
         if isinstance(update, GrantUpdate) and update.status != "accepted":
             feed.reset()
             return
-        if not self._accepts(update):
+        if not self._discovery.accepts(update):
             return
         if feed.epoch != update.epoch:
             feed.epoch = update.epoch

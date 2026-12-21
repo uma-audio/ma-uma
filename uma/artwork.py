@@ -10,7 +10,7 @@ from .py_uma import Artwork, Availability, NodeSnapshot
 @dataclass(frozen=True, slots=True)
 class Cover:
     publisher: int
-    instance: int | None
+    instance: int
     source: int
     artwork: Artwork
 
@@ -26,10 +26,11 @@ def inline_cover(node: NodeSnapshot | None) -> Cover | None:
     if (
         node is None
         or node.availability is not Availability.ONLINE
-        or node.publisher_id not in (None, node.node_id)
+        or node.publisher_id != node.node_id
+        or not node.publisher_instance
         or not (track := node.now_playing)
         or not (source := track.source_id)
-        or (node.publisher_source or node.selected_source_id or source) != source
+        or node.publisher_source not in (None, source)
         or not (art := track.artwork)
         or art.url
         or not art.size

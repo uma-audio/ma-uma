@@ -71,8 +71,7 @@ def _same_stream(first: NodeSnapshot, second: NodeSnapshot) -> bool:
 def _source_id(node: NodeSnapshot) -> int | None:
     if node.publisher_source is not None:
         return node.publisher_source
-    if node.publisher_id in (None, node.node_id) and node.selected_source_id is not None:
-        return node.selected_source_id
+    # An idle publisher can retain its playback target after losing selection.
     return node.now_playing.source_id if node.now_playing is not None else None
 
 
@@ -278,7 +277,8 @@ class PlayerControl:
     async def join(self, node_id: NodeId, leader_id: NodeId, *, timeout: float) -> GroupChange:
         if node_id == leader_id:
             raise ValueError("a node cannot join itself")
-        node = self._require_current(node_id).snapshot
+        observation = self._require_current(node_id)
+        node = observation.snapshot
         leader = self._require_current(leader_id).snapshot
         if leader.role is Role.FOLLOWER:
             raise CommandRejected(leader_id, AckStatus.NOT_LEADER)
@@ -296,12 +296,6 @@ class PlayerControl:
         for participant in (node, leader):
             if participant.single_speaker:
                 raise CommandRejected(participant.node_id, AckStatus.NOT_SUPPORTED)
-        version = node.group_audio_version
-        if version is not None and leader.group_audio_version not in (None, version):
-            raise CommandRejected(
-                node_id, AckStatus.NOT_SUPPORTED, detail="group audio versions must match"
-            )
-
         endpoint = self._nodes.resolve(leader_id)
         if endpoint.audio_port is None:
             raise ValueError("the leader needs a known IPv4 audio endpoint")
@@ -320,7 +314,10 @@ class PlayerControl:
 
         try:
             ack = await self._send(
-                node_id, conductor.command_join(endpoint.host, endpoint.audio_port), timeout
+                node_id,
+                conductor.command_join(endpoint.host, endpoint.audio_port),
+                timeout,
+                expected_watch=observation.watch,
             )
             await self._readback(node_id, ack, timeout, converged)
         except CommandUncertain as error:
@@ -363,16 +360,18 @@ class PlayerControl:
     async def set_single_speaker(
         self, leader_id: NodeId, enabled: bool, *, timeout: float
     ) -> NodeSnapshot:
-        leader = self._require_current(leader_id).snapshot
+        observation = self._require_current(leader_id)
+        leader = observation.snapshot
+        if leader.role is None:
+            raise NodeUnavailable(leader_id)
         if leader.role is Role.FOLLOWER:
             raise CommandRejected(leader_id, AckStatus.NOT_LEADER)
-        if leader.single_speaker is None or leader.group_audio_version == 3:
-            raise CommandRejected(leader_id, AckStatus.NOT_SUPPORTED)
         return await self._apply(
             leader_id,
             conductor.command_set_single_speaker(enabled),
             timeout,
             lambda node: node.single_speaker is enabled and node.role is not Role.FOLLOWER,
+            expected_watch=observation.watch,
         )
 
     async def set_volume(
@@ -482,9 +481,11 @@ class PlayerControl:
         source_id = _source_id(leader.snapshot)
         if source_id is None:
             raise CommandRejected(leader.snapshot.node_id, AckStatus.NO_SOURCE)
-        publisher = leader
         publisher_id = leader.snapshot.publisher_id
-        if publisher_id is not None and publisher_id != leader.snapshot.node_id:
+        if publisher_id is None or leader.snapshot.publisher_instance is None:
+            raise NodeUnavailable(leader.snapshot.node_id)
+        publisher = leader
+        if publisher_id != leader.snapshot.node_id:
             publisher = self._require_current(publisher_id)
             if not _publishes_to(publisher.snapshot, leader.snapshot):
                 raise NodeUnavailable(publisher_id)
@@ -507,7 +508,13 @@ class PlayerControl:
         if not source.capabilities & _CAPABILITIES[action]:
             raise CommandRejected(publisher.snapshot.node_id, AckStatus.NOT_SUPPORTED)
 
-        ack = await self._send(node_id, conductor.command_playback(action), timeout, forwards=True)
+        ack = await self._send(
+            node_id,
+            conductor.command_playback(action),
+            timeout,
+            forwards=True,
+            expected_watch=self._require_current(node_id).watch,
+        )
         if ack.status is AckStatus.OK:
             if node_id != publisher.snapshot.node_id:
                 raise CommandUncertain(node_id, status=ack.status)
@@ -602,46 +609,32 @@ class PlayerControl:
     ) -> NodeSnapshot:
         latency = settings.latency_ms
         requests = []
-        watch = None
-        source_ids: set[int] = set()
-        if latency is not None:
-            if not 0 <= latency <= 65535:
-                raise ValueError("latency must fit the control protocol's milliseconds field")
-            observation = self._require_current(node_id)
-            watch = observation.watch
-            node = observation.snapshot
-            sources = node.sources or ()
-            if node.audio_version == 4 or any(s.latency_ms is not None for s in sources):
-                if (
-                    node.audio_version == 3
-                    or not sources
-                    or any(s.latency_ms is None for s in sources)
-                ):
-                    raise CommandRejected(node_id, AckStatus.NOT_SUPPORTED)
-                source_ids = {source.source_id for source in sources}
-                requests = [
-                    conductor.command_set_source_latency(source.source_id, latency)
-                    for source in sources
-                ]
         if (
-            not requests
+            latency is None
             or settings.channel_selection is not None
             or settings.clock_sync is not None
         ):
-            requests.insert(
-                0,
+            requests.append(
                 conductor.command_set_settings(
-                    None if requests else latency, settings.channel_selection, settings.clock_sync
-                ),
+                    channel_selection=settings.channel_selection, clock_sync=settings.clock_sync
+                )
             )
+        watch = None
+        source_ids: set[int] = set()
+        if latency is not None:
+            if not 50 <= latency <= 65535:
+                raise ValueError("latency must be between 50 and 65535 milliseconds")
+            observation = self._require_current(node_id)
+            watch = observation.watch
+            sources = observation.snapshot.sources
+            if not sources:
+                raise CommandRejected(node_id, AckStatus.NOT_SUPPORTED)
+            for source in sources:
+                source_ids.add(source.source_id)
+                requests.append(conductor.command_set_source_latency(source.source_id, latency))
 
         def same_inputs(node: NodeSnapshot) -> bool:
-            sources = node.sources or ()
-            return (
-                node.audio_version != 3
-                and len(sources) == len(source_ids)
-                and {s.source_id for s in sources if s.latency_ms is not None} == source_ids
-            )
+            return {s.source_id for s in node.sources or ()} == source_ids
 
         def matches(node: NodeSnapshot) -> bool:
             actual = node.settings
@@ -655,7 +648,7 @@ class PlayerControl:
                 and (settings.clock_sync is None or actual.clock_sync is settings.clock_sync)
             )
 
-        # Only send latency edits on the subscription that reported their support.
+        # Only edit the inputs on the subscription that reported them.
         deadline = time.monotonic() + timeout
         for request in requests[:-1]:
             await self._send(node_id, request, timeout, expected_watch=watch)

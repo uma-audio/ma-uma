@@ -18,8 +18,8 @@ is gone. The individual players return with their settings and queues.
 Uma lowers music during local announcements. You can play an announcement
 more quietly, but its volume cannot exceed the speaker's current level.
 
-Use Music Assistant 2.11 or nightly and speaker firmware with Conductor audio
-v3 or v4 and control v1. Group only speakers with the same audio version.
+Use Music Assistant 2.11 or nightly. All speakers need current Uma firmware
+with Conductor audio v4 and control v1.
 Keep speakers and server on a trusted network. Speakers
 fetch audio from Music Assistant's stream server, so its base URL must be
 reachable from each speaker.
@@ -33,11 +33,11 @@ reachable from each speaker.
   among ready inputs. Bluetooth and USB default to 10, HTTP to 1. HTTP
   includes Music Assistant and other network music. A custom group input
   order overrides these priorities.
-- On audio v4, **Latency for all local inputs** (50–1270 ms) changes every
+- **Latency for all local inputs** (50–1270 ms) changes every
   input on that speaker, including on a follower. When values differ, the
   control shows **mixed** and starts with the selected local input's value
-  or the first input's value if none is selected. On v3, set **Group latency**
-  on the leader or a standalone speaker. Changes apply from the next segment.
+  or the first input's value if none is selected. Changes apply from the
+  next segment.
 - Each speaker can prefer BeatLock Fixed or Float for clock synchronization.
 - Choose FLAC or Opus on the speaker sending audio to the group. You can
   adjust the Opus bitrate and allow fallback from FLAC to Opus. These
@@ -136,7 +136,7 @@ the commit below, replace the directory and check that the
 [manifest requirements](uma/manifest.json) match its `pyproject.toml`.
 
 ```sh
-revision=77d539a534b7b190248297e58cea5c152c1c3205
+revision=c98e6e6e028c95307be311cc1be3d214fd7aba2f
 git rm -r -- uma/py_uma
 git -C ../py-uma archive "$revision" src/py_uma | tar -x -C uma --strip-components=1
 git -C ../py-uma show "$revision:LICENSE" > uma/py_uma/LICENSE

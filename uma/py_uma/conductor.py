@@ -36,15 +36,19 @@ from .device_state import BRIDGE_DEVICE_SCHEMA, parse_device_state
 pb: Any = conductor_control_pb2  # protoc constructs the symbols at runtime
 
 MAGIC = b"CNDR"
-VERSION = 1  # the control channel's version; TXT `cv`. A node that advertises no `cv` is not version 1
+VERSION = 1  # control channel, TXT `cv`
+AUDIO_VERSION = 4  # audio channel, TXT `v`
 DEFAULT_PORT = 4011
 HEADER = struct.Struct("<4sBBBBQ")  # magic, version, type, flags, reserved, sender
 MAX_DATAGRAM = 1384
+MAX_AUDIO_DATAGRAM = 1400
 MAX_PAYLOAD = MAX_DATAGRAM - HEADER.size
 
 # Packet types.
 SUBSCRIBE, SUBSCRIBE_REPLY, UNSUBSCRIBE, STATE, COMMAND, ACK, ARTWORK_REQUEST, ARTWORK_CHUNK, MONITOR, DEBUG,\
-    DEVICE, LOG = range(0x30, 0x3C)
+    DEVICE, LOG, GROUP_INPUTS = range(0x30, 0x3D)
+_AUDIO_TYPES = frozenset((*range(0x01, 0x04), *range(0x10, 0x1F), 0x20, 0x21))
+_MANDATORY_CAPABILITIES = pb.CAPABILITY_PLAY | pb.CAPABILITY_PAUSE
 
 
 def _enum_names(enum, prefix: str) -> list[Optional[str]]:
@@ -132,6 +136,8 @@ _FIELD_LIMITS = {
 _VALUE_LIMITS = {
     "Node.level": LEVEL_SCALE,
     "Node.http_port": 65535,
+    "Node.latency_ms": 65535,
+    "Source.priority": 255,
     "Volume.level": LEVEL_SCALE,
     "Endpoint.port": 65535,
     "Device.parts": MAX_DEVICE_PARTS,
@@ -144,6 +150,8 @@ _VALUE_LIMITS = {
 
 
 def encode(sender: int, packet_type: int, payload: bytes) -> bytes:
+    if not SUBSCRIBE <= packet_type <= GROUP_INPUTS:
+        raise ValueError("invalid control packet type")
     if len(payload) > MAX_PAYLOAD:
         raise ValueError(f"control datagram exceeds {MAX_DATAGRAM} bytes")
     if not sender:
@@ -151,17 +159,31 @@ def encode(sender: int, packet_type: int, payload: bytes) -> bytes:
     return HEADER.pack(MAGIC, VERSION, packet_type, 0, 0, sender) + payload
 
 
-def decode_header(datagram: bytes, *, expected_version: int = VERSION) -> Optional[tuple[int, int, bytes]]:
-    """Return the type, sender and payload for a valid header of the expected version."""
-    if not HEADER.size <= len(datagram) <= MAX_DATAGRAM:
+def _decode_header(datagram: bytes, *, audio: bool) -> Optional[tuple[int, int, bytes]]:
+    if not HEADER.size <= len(datagram) <= (MAX_AUDIO_DATAGRAM if audio else MAX_DATAGRAM):
         return None
     magic, version, packet_type, flags, reserved, sender = HEADER.unpack_from(datagram)
-    if magic != MAGIC or version != expected_version or flags or reserved or not sender:
+    if magic != MAGIC or flags or reserved or not sender:
+        return None
+    if audio:
+        if version != AUDIO_VERSION or packet_type not in _AUDIO_TYPES:
+            return None
+    elif version != VERSION or not SUBSCRIBE <= packet_type <= GROUP_INPUTS:
         return None
     return packet_type, sender, datagram[HEADER.size:]
 
 
-def _valid_fields(message: Message, *, strict_enums: bool) -> bool:
+def decode_header(datagram: bytes) -> Optional[tuple[int, int, bytes]]:
+    """Return the type, sender and payload for a valid control header."""
+    return _decode_header(datagram, audio=False)
+
+
+def decode_audio_header(datagram: bytes) -> Optional[tuple[int, int, bytes]]:
+    """Return the type, sender and payload for a valid audio header."""
+    return _decode_header(datagram, audio=True)
+
+
+def _valid_fields(message: Message) -> bool:
     for descriptor, value in message.ListFields():
         key = f"{message.DESCRIPTOR.name}.{descriptor.name}"
         limit = _FIELD_LIMITS.get(key)
@@ -174,15 +196,15 @@ def _valid_fields(message: Message, *, strict_enums: bool) -> bool:
         if maximum is not None and any(number > maximum for number in values):
             return False
         if descriptor.message_type is not None:
-            if any(not _valid_fields(part, strict_enums=strict_enums) for part in values):
+            if any(not _valid_fields(part) for part in values):
                 return False
-        elif strict_enums and descriptor.enum_type is not None and key != "Source.kind":
+        elif descriptor.enum_type is not None and key != "Source.kind":
             if any(number not in descriptor.enum_type.values_by_number for number in values):
                 return False
     return True
 
 
-def _parse(message_class, payload: bytes, *, strict_enums: bool = False):
+def _parse(message_class, payload: bytes):
     if len(payload) > MAX_PAYLOAD:
         return None
     message = message_class()
@@ -190,7 +212,7 @@ def _parse(message_class, payload: bytes, *, strict_enums: bool = False):
         message.ParseFromString(payload)
     except DecodeError:
         return None
-    return message if _valid_fields(message, strict_enums=strict_enums) else None
+    return message if _valid_fields(message) else None
 
 
 def encode_subscribe(sender: int, cookie: int, session: int, topics: int = DEFAULT_TOPICS) -> bytes:
@@ -337,12 +359,10 @@ def command_flush() -> tuple[int, bytes]:
     return COMMAND_KINDS["flush"], b""
 
 
-def command_set_settings(latency_ms: Optional[int] = None, channel_selection: Optional[str] = None,
+def command_set_settings(*, channel_selection: Optional[str] = None,
                          clock_sync: Optional[str] = None) -> tuple[int, bytes]:
     """Any subset; `channel_selection` only on a node with a mono sink (else `not_supported`)."""
     message = pb.SetSettings()
-    if latency_ms is not None:
-        message.latency_ms = latency_ms
     if channel_selection:
         message.channel_selection = CHANNEL_SELECTIONS.index(channel_selection)
     if clock_sync:
@@ -386,7 +406,7 @@ def _decode_node(node, state: dict) -> None:
         "name": node.name, "role": _name(ROLES, node.role), "latency_ms": node.latency_ms,
         "publisher_id": f"{node.publisher_id:016x}", "publisher_instance": node.publisher_instance,
         "publisher_source": node.publisher_source,
-        "single_speaker": node.single_speaker if node.HasField("single_speaker") else None,
+        "single_speaker": node.single_speaker,
         "sink_channels": node.sink_channels, "channel_selection": _name(CHANNEL_SELECTIONS, node.channel_selection),
         "codec": {"codec": _name(CODECS, codec.codec), "opus_bitrate_kbps": codec.opus_bitrate_kbps,
                   "opus_complexity": codec.opus_complexity, "opus_loss_percent": codec.opus_loss_percent,
@@ -409,7 +429,7 @@ def _decode_node(node, state: dict) -> None:
 def _decode_source(source) -> dict:
     return {"id": source.id, "name": source.name, "priority": source.priority, "active": source.active,
             "selected": source.selected, "kind": _name(SOURCE_KINDS, source.kind, "other"),
-            "latency_ms": source.latency_ms or None,
+            "latency_ms": source.latency_ms,
             "capabilities": [c for i, c in enumerate(CAPABILITIES) if source.capabilities & (1 << i)]}
 
 
@@ -439,9 +459,18 @@ def decode_state(sender: int, payload: bytes, *, _granted: int | None = None) ->
     `sources`, `now_playing`, plus `sequence` and
     `revision`. Sections of topics not subscribed to are missing or empty. `counters`, `control`
     and the rest of `clock` come with Debug (`merge_debug`). None when the packet is malformed."""
-    message = _parse(pb.State, payload, strict_enums=_granted is not None)
+    message = _parse(pb.State, payload)
     if message is None:
         return None
+    if message.HasField("node") and not message.node.HasField("single_speaker"):
+        return None
+    source_ids: set[int] = set()
+    for source in message.sources.sources:
+        if (not 1 <= source.id <= 65535 or source.id in source_ids
+                or not 50 <= source.latency_ms <= 65535
+                or source.capabilities & _MANDATORY_CAPABILITIES != _MANDATORY_CAPABILITIES):
+            return None
+        source_ids.add(source.id)
     if _granted is not None:
         for section in ("node", "sources", "group"):
             if message.HasField(section) != bool(_granted & TOPICS[section]):
@@ -466,11 +495,11 @@ def _counters(counters, names: list[str | None]) -> dict:
     return {_name(names, i, f"counter_{i}"): value for i, value in enumerate(counters.values)}
 
 
-def decode_debug(sender: int, payload: bytes, *, _strict: bool = False) -> Optional[dict]:
+def decode_debug(sender: int, payload: bytes) -> Optional[dict]:
     """A `Debug` as a dict: `sequence`, `clock` (state, mode, offset_ns, raw_offset_ns, skew_ppm, rate_ppm,
     rtt_ns, min_rtt_ns, phase_error_ns, samples, rejected, reanchors), `missing_blocks`,
     `counters` and `control` by name. None when malformed."""
-    message = _parse(pb.Debug, payload, strict_enums=_strict)
+    message = _parse(pb.Debug, payload)
     if message is None:
         return None
     clock = message.clock
@@ -503,12 +532,12 @@ def merge_debug(state: dict, debug: dict) -> dict:
     return merged
 
 
-def decode_monitor(sender: int, payload: bytes, *, _strict: bool = False) -> Optional[dict]:
+def decode_monitor(sender: int, payload: bytes) -> Optional[dict]:
     """A `Monitor` as a dict: `sequence`, `uptime_ms`, `interval_ms`, `sample_us`, `cores`
     (load per core, 0 … 1), `memory` (by kind: total, free, min_free, largest_free in bytes),
     `tasks` (id, name, core or None, priority, state, external_stack, cpu 0 … 1 of one core,
     stack_free in bytes) and `total_tasks`. None when malformed."""
-    message = _parse(pb.Monitor, payload, strict_enums=_strict)
+    message = _parse(pb.Monitor, payload)
     if message is None:
         return None
     memory = {_name(MEMORY_KINDS, region.kind): {"total": region.total, "free": region.free,
@@ -548,10 +577,10 @@ def merge_device(device: dict, message):
     return message
 
 
-def decode_log(payload: bytes, *, _strict: bool = False) -> Optional[dict]:
+def decode_log(payload: bytes) -> Optional[dict]:
     """A `Log`: `first_line`, `dropped` and `lines` (unit, tag, level, uptime_us or None,
     text). None when malformed."""
-    message = _parse(pb.Log, payload, strict_enums=_strict)
+    message = _parse(pb.Log, payload)
     if message is None:
         return None
     return {"first_line": message.first_line, "dropped": message.dropped,
@@ -626,6 +655,8 @@ class Subscription:
     def restart(self) -> None:
         """A new subscription: the node may have restarted, and its sequences with it, so the
         next packets count whatever their numbers."""
+        self.state = None
+        self.last_state = 0.0
         self.sequence = None
         self.revision = None
         self.debug_sequence = None
@@ -853,7 +884,7 @@ class ControlClient:
                 if not self._running:
                     return {"status": "closed"}
                 subscription = self._subscriptions.get(endpoint)
-                if (_generation or expected_node_id is not None) and not self._can_send(
+                if (subscription is not None or _generation or expected_node_id is not None) and not self._can_send(
                     subscription, expected_node_id, _generation
                 ):
                     return {"status": "unavailable"}
@@ -1007,8 +1038,9 @@ class ControlClient:
         return (
             subscription is not None
             and subscription.generation == generation
-            and subscription.node_id == node_id
+            and node_id in (None, subscription.node_id)
             and subscription.subscribed
+            and (not (subscription.granted or 0) & STATE_TOPICS or subscription.state is not None)
             and subscription.heard is not None
             and time.monotonic() - subscription.heard < STALE_AFTER
         )
@@ -1116,7 +1148,7 @@ class ControlClient:
                 if packet_type == ARTWORK_CHUNK:
                     self._receive_chunk(source, subscription, sender, payload, now)
                     continue
-                if subscription is None or (subscription.generation and not subscription.subscribed):
+                if subscription is None or not subscription.subscribed:
                     continue
                 callback, arguments = self._receive_sample(subscription, packet_type, sender, payload, now)
             if callback is not None:
@@ -1135,6 +1167,9 @@ class ControlClient:
             return  # a delayed reply for a different topic request
         self._heard(subscription, sender, now)
         if status == "accepted":
+            if ((subscription.granted or 0) ^ reply["topics"]) & STATE_TOPICS:
+                subscription.state = None
+                subscription.last_state = 0.0
             subscription.last_reply = status
             subscription.cookie = reply["cookie"]
             subscription.granted = reply["topics"]
@@ -1203,14 +1238,11 @@ class ControlClient:
 
     def _receive_sample(self, subscription: Subscription, packet_type: int, sender: int,
                         payload: bytes, now: float) -> tuple[Callable[..., None] | None, tuple]:
-        strict = bool(subscription.generation)
-        topics = subscription.topics
-        if strict:
-            topics &= subscription.granted or 0
+        topics = subscription.topics & (subscription.granted or 0)
         callback: Callable[..., None] | None = None
         arguments: tuple = ()
         if packet_type == STATE and topics & STATE_TOPICS:
-            state = decode_state(sender, payload, _granted=topics if strict else None)
+            state = decode_state(sender, payload, _granted=topics)
             if (state is None or state["sequence"] == subscription.sequence
                     or _older(state["sequence"], subscription.sequence)
                     or _older(state["revision"], subscription.revision)):
@@ -1221,7 +1253,7 @@ class ControlClient:
             subscription.last_state = now
             callback = self.on_state
         elif packet_type == DEBUG and topics & TOPICS["debug"]:
-            debug = decode_debug(sender, payload, _strict=strict)
+            debug = decode_debug(sender, payload)
             if debug is None or debug["sequence"] == subscription.debug_sequence or _older(
                 debug["sequence"], subscription.debug_sequence
             ):
@@ -1231,7 +1263,7 @@ class ControlClient:
             if subscription.state is not None:
                 subscription.state = merge_debug(subscription.state, debug)
         elif packet_type == MONITOR and topics & TOPICS["monitor"]:
-            monitor = decode_monitor(sender, payload, _strict=strict)
+            monitor = decode_monitor(sender, payload)
             if monitor is None:
                 return None, ()
             if subscription.monitor is not None:
@@ -1246,8 +1278,8 @@ class ControlClient:
                 return None, ()
             callback = self.on_device
         elif packet_type == LOG and topics & TOPICS["log"]:
-            log = decode_log(payload, _strict=strict)
-            if log is None or (strict and not log["lines"]):
+            log = decode_log(payload)
+            if log is None or not log["lines"]:
                 return None, ()
             callback = self.on_log
             arguments = (log,)

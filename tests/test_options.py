@@ -16,12 +16,21 @@ SETTINGS = py_uma.NodeSettings(
 )
 CODEC = py_uma.CodecSettings(py_uma.Codec.FLAC, 224, 6, 12, True)
 HTTP = py_uma.Source(
-    3, "http", py_uma.SourceKind.OTHER, 1, False, py_uma.SourceCapability(0)
+    3,
+    "http",
+    py_uma.SourceKind.OTHER,
+    1,
+    False,
+    py_uma.SourceCapability.PLAY | py_uma.SourceCapability.PAUSE,
+    latency_ms=500,
 )
 SPEAKER = py_uma.NodeSnapshot(
     1,
     availability=py_uma.Availability.ONLINE,
     role=py_uma.Role.STANDALONE,
+    single_speaker=False,
+    publisher_id=1,
+    publisher_instance=42,
     settings=SETTINGS,
     codec=CODEC,
     sources=(HTTP,),
@@ -55,7 +64,7 @@ class TestOptions(IsolatedAsyncioTestCase):
             SPEAKER,
             settings=py_uma.NodeSettings(latency_ms=540),
             codec=None,
-            sources=(replace(HTTP, priority=0),),
+            sources=(replace(HTTP, priority=0, latency_ms=540),),
         )
         self.player.update_node(limited)
         self.assertEqual(self.options(), {"latency_ms": 540, "priority_3": 0})
@@ -85,24 +94,41 @@ class TestOptions(IsolatedAsyncioTestCase):
             ("latency_ms", 1270, py_uma.NodeSettings(latency_ms=1270)),
         ):
             with self.subTest(key=key, value=value):
+                latency = expected.latency_ms or HTTP.latency_ms
                 self.client.set_settings.return_value = replace(
-                    SPEAKER, settings=expected
+                    SPEAKER,
+                    settings=replace(expected, latency_ms=latency),
+                    sources=(replace(HTTP, latency_ms=latency),),
                 )
                 await self.player.set_option(key, value)
                 self.client.set_settings.assert_awaited_with(SPEAKER.node_id, expected)
                 self.assertEqual(self.options()[key], value)
 
+    async def test_unknown_publisher_keeps_local_input_settings_only(self):
+        for node in (
+            replace(SPEAKER, publisher_id=None),
+            replace(SPEAKER, publisher_instance=None),
+        ):
+            self.client.get_node.return_value = node
+            self.player.update_node(node)
+            self.assertNotIn("group_codec", self.options())
+            self.assertIn("latency_ms", self.options())
+            self.assertIn("priority_3", self.options())
+            with self.assertRaises(PlayerCommandFailed):
+                await self.player.set_option("group_codec", "opus")
+        self.client.set_codec.assert_not_awaited()
+
     async def test_local_input_latency_on_a_follower(self):
         usb = replace(HTTP, source_id=1, name="usb", latency_ms=75)
-        http = replace(HTTP, latency_ms=500)
         follower = replace(
             SPEAKER,
             role=py_uma.Role.FOLLOWER,
-            audio_version=4,
             settings=replace(SETTINGS, latency_ms=None),
-            sources=(usb, http),
-            selected_source_id=http.source_id,
+            sources=(usb, HTTP),
+            selected_source_id=HTTP.source_id,
         )
+        self.player.update_node(replace(follower, selected_source_id=None))
+        self.assertEqual(self.options()["latency_ms"], usb.latency_ms)
         self.client.get_node.return_value = follower
         self.player.update_node(follower)
         option = next(o for o in self.player.options if o.key == "latency_ms")
@@ -111,26 +137,24 @@ class TestOptions(IsolatedAsyncioTestCase):
         self.client.set_settings.return_value = replace(
             follower,
             settings=replace(SETTINGS, latency_ms=300),
-            sources=(replace(usb, latency_ms=300), replace(http, latency_ms=300)),
+            sources=(replace(usb, latency_ms=300), replace(HTTP, latency_ms=300)),
         )
         await self.player.set_option("latency_ms", 300)
         self.client.set_settings.assert_awaited_once_with(
             follower.node_id, py_uma.NodeSettings(latency_ms=300)
         )
         self.assertEqual(self.options()["latency_ms"], 300)
-        for node in (
-            replace(follower, sources=(usb, HTTP)),
-            replace(follower, audio_version=3),
-        ):
+
+    async def test_latency_requires_local_inputs(self):
+        for node in (replace(SPEAKER, sources=None), replace(SPEAKER, sources=())):
             self.client.get_node.return_value = node
             self.player.update_node(node)
             self.assertNotIn("latency_ms", self.options())
             with self.assertRaises(PlayerCommandFailed):
                 await self.player.set_option("latency_ms", 300)
-        self.client.set_settings.assert_awaited_once()
+        self.client.set_settings.assert_not_awaited()
 
     async def test_roles_and_local_priorities(self):
-        # On v3 the leader owns latency, the publishing follower owns codec.
         publisher = replace(
             SPEAKER,
             node_id=2,
@@ -155,7 +179,7 @@ class TestOptions(IsolatedAsyncioTestCase):
         follower = UmaPlayer(self.player.provider, publisher)
         keys = {o.key for o in follower.options}
         self.assertIn("group_codec", keys)
-        self.assertNotIn("latency_ms", keys)
+        self.assertIn("latency_ms", keys)
         self.client.set_codec.return_value = replace(
             publisher, codec=replace(CODEC, codec=py_uma.Codec.OPUS)
         )

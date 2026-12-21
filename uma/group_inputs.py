@@ -26,7 +26,6 @@ type Watch = tuple[int, int]
 type Key = tuple[int, int]
 GROUP_INPUT = "group_input"
 _TOPIC = conductor.TOPICS["group_inputs"]
-_PACKET = 0x3C
 _CHANGED = "The group inputs changed. Check the latest order and try again."
 
 
@@ -67,7 +66,7 @@ def watch_inputs(
     def sample(
         sub: conductor.Subscription, kind: int, sender: int, payload: bytes, now: float
     ) -> tuple[Callable | None, tuple]:
-        if kind != _PACKET:
+        if kind != conductor.GROUP_INPUTS:
             return receive(sub, kind, sender, payload, now)
         if sub.subscribed and (sub.granted or 0) & _TOPIC:
             watch = (sub.generation, sub.epoch)

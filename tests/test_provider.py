@@ -24,6 +24,7 @@ SPEAKER = NodeSnapshot(
     endpoint=Endpoint("192.0.2.1", audio_port=4010),
     availability=Availability.ONLINE,
     role=Role.STANDALONE,
+    single_speaker=False,
 )
 
 
@@ -143,6 +144,7 @@ class TestUma(IsolatedAsyncioTestCase):
             node_id=2,
             role=Role.FOLLOWER,
             leader_id=leader.node_id,
+            subscribed_to_leader=True,
             single_speaker=False,
         )
         sub = replace(follower, node_id=3, single_speaker=True)
@@ -231,7 +233,10 @@ class TestUma(IsolatedAsyncioTestCase):
             py_uma.SourceKind.BLUETOOTH,
             10,
             True,
-            py_uma.SourceCapability.ARTWORK,
+            py_uma.SourceCapability.PLAY
+            | py_uma.SourceCapability.PAUSE
+            | py_uma.SourceCapability.ARTWORK,
+            latency_ms=500,
         )
         leader = replace(
             SPEAKER,

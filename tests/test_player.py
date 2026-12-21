@@ -12,6 +12,7 @@ from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailable
 from music_assistant_models.player import PlayerMedia
 
 from uma import py_uma
+from uma.artwork import inline_cover
 from uma.player import UmaPlayer, protocol_id
 
 KITCHEN = py_uma.NodeSnapshot(
@@ -20,9 +21,18 @@ KITCHEN = py_uma.NodeSnapshot(
     endpoint=py_uma.Endpoint("192.0.2.1", audio_port=4010),
     availability=py_uma.Availability.ONLINE,
     role=py_uma.Role.STANDALONE,
+    single_speaker=False,
+    publisher_id=0x020000000001,
+    publisher_instance=42,
     volume=py_uma.Volume(0.5, False),
 )
-HALL = replace(KITCHEN, node_id=2, name="Hall", endpoint=py_uma.Endpoint("192.0.2.2"))
+HALL = replace(
+    KITCHEN,
+    node_id=2,
+    name="Hall",
+    endpoint=py_uma.Endpoint("192.0.2.2"),
+    publisher_id=2,
+)
 LEADER = replace(
     KITCHEN, role=py_uma.Role.LEADER, members=(py_uma.GroupMember(HALL.node_id),)
 )
@@ -42,6 +52,7 @@ BLUETOOTH = py_uma.Source(
     | py_uma.SourceCapability.PAUSE
     | py_uma.SourceCapability.NEXT
     | py_uma.SourceCapability.PREVIOUS,
+    latency_ms=500,
 )
 
 
@@ -120,6 +131,8 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
 
     async def test_group_changes_and_individual_controls(self) -> None:
+        nodes = {KITCHEN.node_id: KITCHEN, HALL.node_id: HALL}
+        self.client.get_node.side_effect = nodes.get
         self.client.join.return_value = py_uma.GroupChange(FOLLOWER, LEADER)
         leader, member = self.kitchen, self.hall
         self.assertEqual(leader.can_group_with, {"uma"})
@@ -142,6 +155,7 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertEqual(member.volume_level, 0)
         self.assertTrue(member.volume_muted)
         self.assertEqual(leader.volume_level, 50)
+        nodes.update({LEADER.node_id: LEADER, FOLLOWER.node_id: FOLLOWER})
         self.client.leave.return_value = py_uma.GroupChange(HALL, KITCHEN)
         await leader.set_members(player_ids_to_remove=[member.protocol_id])
         self.client.leave.assert_awaited_once_with(member.node_id)
@@ -154,70 +168,66 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.client.leave.return_value = py_uma.GroupChange(
             KITCHEN, former_member_ids=(HALL.node_id,)
         )
-        self.client.get_node.return_value = HALL
+        self.client.get_node.side_effect = {
+            LEADER.node_id: LEADER,
+            HALL.node_id: HALL,
+        }.get
         await self.kitchen.ungroup()
         self.client.leave.assert_awaited_once_with(KITCHEN.node_id)
         self.assertEqual(self.kitchen.group_members, [])
         self.assertIsNone(self.hall.synced_to)
 
-    async def test_incompatible_audio_versions_preserve_group_and_playback(
-        self,
-    ) -> None:
-        self.client.get_node.side_effect = {
-            self.kitchen.node_id: replace(LEADER, audio_version=4),
-            self.hall.node_id: replace(HALL, audio_version=3),
-        }.get
-        self.hall.media.status = py_uma.MediaStatus(
-            py_uma.MediaOperation(self.hall.node_id, "music", py_uma.MediaKind.MUSIC),
-            py_uma.MediaState.RENDERING,
-            0,
-        )
-        with self.assertRaisesRegex(PlayerCommandFailed, "audio versions"):
-            await self.kitchen.set_members(
-                [self.hall.protocol_id], [self.kitchen.protocol_id]
-            )
-        self.client.leave.assert_not_called()
-        self.client.stop_media.assert_not_called()
-        self.client.join.assert_not_called()
-
-    async def test_unknown_leader_checks_added_and_retained_members(self) -> None:
-        hall = replace(HALL, audio_version=3)
-        desk = replace(HALL, node_id=3, name="Desk", audio_version=4)
+    async def test_replace_member(self) -> None:
+        desk = replace(HALL, node_id=3, name="Desk", publisher_id=3)
         desk_player = UmaPlayer(self.provider, desk)
         self.provider.get_protocol.side_effect = {
             player.protocol_id: player
             for player in (self.kitchen, self.hall, desk_player)
         }.get
         self.client.get_node.side_effect = {
-            node.node_id: node for node in (LEADER, hall, desk)
+            node.node_id: node for node in (LEADER, FOLLOWER, desk)
         }.get
-        self.hall.media.status = py_uma.MediaStatus(
-            py_uma.MediaOperation(hall.node_id, "music", py_uma.MediaKind.MUSIC),
-            py_uma.MediaState.RENDERING,
-            0,
-        )
-        with self.assertRaisesRegex(PlayerCommandFailed, "audio versions"):
-            await self.kitchen.set_members(
-                [self.hall.protocol_id, desk_player.protocol_id],
-                [self.kitchen.protocol_id],
-            )
-        with self.assertRaisesRegex(PlayerCommandFailed, "audio versions"):
-            await self.kitchen.set_members([desk_player.protocol_id])
-        self.client.leave.assert_not_called()
-        self.client.stop_media.assert_not_called()
-        self.client.join.assert_not_called()
-
-        self.hall.update_node(replace(FOLLOWER, audio_version=3))
-        self.client.leave.return_value = py_uma.GroupChange(hall, KITCHEN)
+        self.kitchen.update_node(LEADER)
+        self.hall.update_node(FOLLOWER)
+        self.client.leave.return_value = py_uma.GroupChange(HALL, KITCHEN)
         self.client.join.return_value = py_uma.GroupChange(
-            replace(FOLLOWER, node_id=desk.node_id, audio_version=4),
+            replace(FOLLOWER, node_id=desk.node_id),
             replace(LEADER, members=(py_uma.GroupMember(desk.node_id),)),
         )
         await self.kitchen.set_members(
             [desk_player.protocol_id], [self.hall.protocol_id]
         )
-        self.client.leave.assert_awaited_once_with(hall.node_id)
+        self.client.leave.assert_awaited_once_with(HALL.node_id)
         self.client.join.assert_awaited_once_with(desk.node_id, LEADER.node_id)
+
+    async def test_missing_group_state_preserves_membership_and_playback(self) -> None:
+        self.kitchen.update_node(LEADER)
+        self.hall.media.status = py_uma.MediaStatus(
+            py_uma.MediaOperation(HALL.node_id, "music", py_uma.MediaKind.MUSIC),
+            py_uma.MediaState.RENDERING,
+            0,
+        )
+        for participant in (LEADER, HALL):
+            for unavailable in (
+                None,
+                replace(participant, availability=py_uma.Availability.STALE),
+                replace(participant, role=None),
+                replace(participant, single_speaker=None),
+            ):
+                nodes = {LEADER.node_id: LEADER, HALL.node_id: HALL}
+                nodes[participant.node_id] = unavailable
+                self.client.get_node.side_effect = nodes.get
+                with (
+                    self.subTest(node=participant.node_id, state=unavailable),
+                    self.assertRaises(PlayerUnavailableError),
+                ):
+                    await self.kitchen.set_members(
+                        [self.hall.protocol_id],
+                        [self.kitchen.protocol_id] if participant is HALL else None,
+                    )
+        self.client.leave.assert_not_called()
+        self.client.stop_media.assert_not_called()
+        self.client.join.assert_not_called()
 
     async def test_single_speaker_uses_the_leader_and_blocks_group_changes(
         self,
@@ -267,6 +277,10 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         )
 
     async def test_command_errors_do_not_create_group(self) -> None:
+        self.client.get_node.side_effect = {
+            KITCHEN.node_id: KITCHEN,
+            HALL.node_id: HALL,
+        }.get
         self.client.join.side_effect = py_uma.GroupConvergenceError(
             py_uma.GroupChange(HALL)
         )
@@ -334,6 +348,7 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
                 KITCHEN,
                 sources=(BLUETOOTH,),
                 selected_source_id=BLUETOOTH.source_id,
+                publisher_source=BLUETOOTH.source_id,
                 playing=True,
             )
         )
@@ -356,13 +371,39 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
 
     async def test_reattach_restores_paused_source_if_info_fails(self) -> None:
         player = self.kitchen
-        track = py_uma.NowPlaying(py_uma.PlaybackState.PAUSED, title="Song")
+        track = py_uma.NowPlaying(
+            py_uma.PlaybackState.PAUSED, source_id=2, title="Song"
+        )
         player.update_node(replace(KITCHEN, now_playing=track))
         await player.on_detach()
         self.client.speaker_info.side_effect = py_uma.NodeUnavailable(KITCHEN.node_id)
         await player.on_attach(Mock())
         self.assertEqual(player.playback_state, PlaybackState.PAUSED)
         self.assertEqual(player.current_media.title, "Song")
+
+    async def test_unknown_publisher_does_not_claim_local_inputs_or_cover(self) -> None:
+        track = py_uma.NowPlaying(
+            py_uma.PlaybackState.PAUSED,
+            source_id=BLUETOOTH.source_id,
+            artwork=py_uma.Artwork(1, size=6, content_type="image/jpeg"),
+        )
+        local = replace(KITCHEN, sources=(BLUETOOTH,), now_playing=track)
+        self.client.active_source.return_value = BLUETOOTH
+        self.kitchen.update_node(local)
+        self.assertIsNotNone(inline_cover(local))
+        self.assertEqual(self.kitchen.current_media.title, "Bluetooth")
+        for node in (
+            replace(local, publisher_id=None),
+            replace(local, publisher_instance=None),
+        ):
+            self.client.get_node.return_value = node
+            self.kitchen.update_node(node)
+            self.assertIsNone(inline_cover(node))
+            self.assertFalse(self.kitchen.source_list)
+            self.assertIsNone(self.kitchen.active_source)
+            with self.assertRaises(PlayerUnavailableError):
+                await self.kitchen.next_track()
+        self.client.source_action.assert_not_called()
 
     async def test_publisher_arrives_after_paused_leader(self) -> None:
         track = py_uma.NowPlaying(py_uma.PlaybackState.PAUSED, source_id=2)
@@ -378,11 +419,14 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.client.active_source.return_value = BLUETOOTH
         self.kitchen.update_node(leader)
         self.assertTrue(self.kitchen.source_list[0].can_next_previous)
-        source = replace(BLUETOOTH, capabilities=py_uma.SourceCapability.METADATA)
+        source = replace(
+            BLUETOOTH,
+            capabilities=py_uma.SourceCapability.PLAY | py_uma.SourceCapability.PAUSE,
+        )
         self.client.get_node.return_value = replace(FOLLOWER, sources=(source,))
         self.client.active_source.return_value = source
         self.kitchen.update_node(leader)
-        self.assertFalse(self.kitchen.source_list[0].can_play_pause)
+        self.assertTrue(self.kitchen.source_list[0].can_play_pause)
         self.assertFalse(self.kitchen.source_list[0].can_next_previous)
 
     async def test_usb_skip_targets_only_verified_publisher(self) -> None:
