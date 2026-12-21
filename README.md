@@ -87,6 +87,25 @@ and restarts that speaker. It comes back under the same device ID. Bluetooth
 and network discovery use the new name. A custom display name set in Music
 Assistant stays local and can override what Music Assistant shows.
 
+## Stereo pairs
+
+In Music Assistant's player output settings, combine two idle, ungrouped Uma
+speakers into a stereo player. Choose **Front left** and **Front right**, then
+name the pair. Both speakers need to be online and support channel selection.
+The left speaker receives the stereo stream and leads the right speaker.
+
+**Combining removes the two individual Uma outputs.** Music Assistant deletes
+an individual player, including its queue and settings, if that was its last
+output. The pair has its own queue. Volume and mute apply to both speakers.
+An announcement temporarily uses the stereo stream. Set up Bluetooth, input
+priorities and the hardware names on the individual speakers before pairing.
+
+The pair stays together across restarts. It is unavailable while either
+speaker is offline or belongs to another group. Remove the stereo player
+to use the speakers separately or regroup them. Uma restores each speaker's
+previous channel when reachable. Keep the provider installed until both
+speakers are back.
+
 ## Test a pushed checkout
 
 Enable SSH in the **Terminal & SSH** app. Run the [installer](scripts/install-haos.sh)

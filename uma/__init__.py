@@ -18,4 +18,9 @@ async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
 ) -> UmaProvider:
     """Create one provider for all Uma speakers on the local network."""
-    return UmaProvider(mass, manifest, config, {ProviderFeature.SYNC_PLAYERS})
+    return UmaProvider(
+        mass,
+        manifest,
+        config,
+        {ProviderFeature.SYNC_PLAYERS, ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER},
+    )

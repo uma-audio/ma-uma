@@ -90,8 +90,11 @@ class UmaPlayer(PlayerProtocol):
     _attr_paused_position_reliable = True
     _attr_trusts_reported_source = True
 
-    def __init__(self, provider: UmaProvider, node: NodeSnapshot) -> None:
-        super().__init__(provider, protocol_id(node.node_id))
+    def __init__(
+        self, provider: UmaProvider, node: NodeSnapshot, *, pair_id: str | None = None
+    ) -> None:
+        super().__init__(provider, pair_id or protocol_id(node.node_id))
+        self._physical = pair_id is None
         self.node_id = node.node_id
         self.client = provider.client
         self._option_lock = asyncio.Lock()
@@ -102,7 +105,7 @@ class UmaPlayer(PlayerProtocol):
             manufacturer="Uma Audio", model="Uma speaker"
         )
         # Uma firmware uses the Wi-Fi MAC as its 64-bit node ID.
-        if 1 < self.node_id < 1 << 48:
+        if self._physical and 1 < self.node_id < 1 << 48:
             mac = self.node_id.to_bytes(6).hex(":")
             if is_valid_mac_address(mac):
                 self._attr_device_info.mac_address = mac
@@ -112,10 +115,11 @@ class UmaPlayer(PlayerProtocol):
             PlayerFeature.PLAY_ANNOUNCEMENT,
             PlayerFeature.VOLUME_SET,
             PlayerFeature.VOLUME_MUTE,
-            PlayerFeature.OPTIONS,
             PlayerFeature.SET_MEMBERS,
             PlayerFeature.NEXT_PREVIOUS,
         }
+        if self._physical:
+            self._attr_supported_features.add(PlayerFeature.OPTIONS)
         self._attr_can_group_with = {provider.instance_id}
         self.group_inputs = GroupInputs(self.client, self.node_id, self._group_option)
         self._apply_node(node)
@@ -140,22 +144,28 @@ class UmaPlayer(PlayerProtocol):
         return [
             replace(CONF_ENTRY_OUTPUT_CHANNELS, value="stereo", hidden=True),
             CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED,
-            *self.bluetooth.entries(),
+            *(self.bluetooth.entries() if self._physical else []),
         ]
 
     async def handle_config_action(
         self, action: str
     ) -> list[ConfigEntry] | ConfigActionResult | None:
-        if (result := await self.bluetooth.handle(action)) is not None:
+        if (
+            self._physical
+            and (result := await self.bluetooth.handle(action)) is not None
+        ):
             return result
         return await super().handle_config_action(action)
 
     @property
     def setup_flow_available(self) -> bool:
-        return self.available
+        return self._physical and self.available
 
     async def run_setup_flow(self, session: SetupSession) -> None:
         """Rename the physical speaker only on explicit form submission."""
+        if not self._physical:
+            raise SetupFlowError("Only individual Uma speakers can be renamed")
+        attached = self.player
         original = self.node.name
         field = ConfigEntry(
             key="uma_speaker_name",
@@ -171,6 +181,12 @@ class UmaPlayer(PlayerProtocol):
             values = await session.form(
                 [field], step_id="rename_speaker", last_step=True, errors=errors
             )
+            # The speaker can have moved to a stereo pair while the form
+            # was open. Never restart it on behalf of a former player.
+            if self.player is None or self.player is not attached:
+                raise SetupFlowError(
+                    "The Uma speaker is no longer attached to this player."
+                )
             name = values[field.key]
             if not isinstance(name, str) or not name.strip():
                 errors = {field.key: "Enter a speaker name."}
@@ -252,7 +268,8 @@ class UmaPlayer(PlayerProtocol):
         """Publish speaker updates from discovery or a confirmed command."""
         if node != self.node or self._publisher_inputs(node) != self._inputs:
             if (
-                self.player
+                self._physical
+                and self.player
                 and node.availability is Availability.ONLINE
                 and not self.available
             ):
@@ -306,6 +323,8 @@ class UmaPlayer(PlayerProtocol):
     async def set_option(
         self, option_key: str, option_value: PlayerOptionValueType
     ) -> None:
+        if not self._physical:
+            raise PlayerCommandFailed("Only individual Uma speakers have these options")
         # Conductor replaces all codec fields in one command. Serialize edits
         # through confirmed readback to preserve concurrent slider changes.
         async with self._option_lock:
@@ -407,7 +426,11 @@ class UmaPlayer(PlayerProtocol):
 
     def _member(self, member_id: str) -> UmaPlayer:
         player = self.provider.get_protocol(member_id)
-        if not isinstance(player, UmaPlayer) or player.provider is not self.provider:
+        if (
+            not isinstance(player, UmaPlayer)
+            or player.provider is not self.provider
+            or player.grouping_locked
+        ):
             raise PlayerCommandFailed(f"Unknown Uma speaker {member_id}")
         return player
 
@@ -460,7 +483,7 @@ class UmaPlayer(PlayerProtocol):
             round(node.volume.level * 100) if node.volume else None
         )
         self._attr_volume_muted = node.volume.muted if node.volume else None
-        options = player_options(node) if self.available else []
+        options = player_options(node) if self._physical and self.available else []
         # Input order arrives on a separate topic from regular node state.
         options.extend(o for o in self._attr_options if o.key == GROUP_INPUT)
         if options != self._attr_options:
@@ -522,7 +545,7 @@ class UmaPlayer(PlayerProtocol):
                 passive=True,
                 is_input=source.name in ("usb", "bluetooth"),
                 owner_player_id=protocol_id(publisher_id)
-                if publisher_id != self.node_id
+                if self._physical and publisher_id != self.node_id
                 else None,
                 can_play_pause=_PLAY_PAUSE in caps,
                 can_next_previous=source == verified and _SKIP in caps,

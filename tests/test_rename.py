@@ -37,6 +37,7 @@ class TestRename(IsolatedAsyncioTestCase):
             return_value=CommandAck(1, py_uma.AckStatus.OK, 0, b"")
         )
         self.player = UmaPlayer(Mock(client=client, instance_id="uma"), self.node)
+        self.player.set_player(Mock())
         self.finish = AsyncMock(return_value={"player_id": self.player.protocol_id})
         self.session = SetupSession(
             self.player.mass,
@@ -89,6 +90,15 @@ class TestRename(IsolatedAsyncioTestCase):
     async def test_concurrent_change(self) -> None:
         task = await self.start()
         self.player.update_node(replace(self.node, name="Hall"))
+        self.session.handle_submit({"uma_speaker_name": "Room"})
+        with self.assertRaises(SetupFlowError):
+            await task
+        self.send.assert_not_awaited()
+        self.finish.assert_not_awaited()
+
+    async def test_detached_while_rename_form_is_open(self) -> None:
+        task = await self.start()
+        self.player.set_player(None)
         self.session.handle_submit({"uma_speaker_name": "Room"})
         with self.assertRaises(SetupFlowError):
             await task
