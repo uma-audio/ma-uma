@@ -92,8 +92,45 @@ class TestOptions(IsolatedAsyncioTestCase):
                 self.client.set_settings.assert_awaited_with(SPEAKER.node_id, expected)
                 self.assertEqual(self.options()[key], value)
 
+    async def test_local_input_latency_on_a_follower(self):
+        usb = replace(HTTP, source_id=1, name="usb", latency_ms=75)
+        http = replace(HTTP, latency_ms=500)
+        follower = replace(
+            SPEAKER,
+            role=py_uma.Role.FOLLOWER,
+            audio_version=4,
+            settings=replace(SETTINGS, latency_ms=None),
+            sources=(usb, http),
+            selected_source_id=http.source_id,
+        )
+        self.client.get_node.return_value = follower
+        self.player.update_node(follower)
+        option = next(o for o in self.player.options if o.key == "latency_ms")
+        self.assertIn("mixed", option.name)
+        self.assertEqual(option.value, 500)
+        self.client.set_settings.return_value = replace(
+            follower,
+            settings=replace(SETTINGS, latency_ms=300),
+            sources=(replace(usb, latency_ms=300), replace(http, latency_ms=300)),
+        )
+        await self.player.set_option("latency_ms", 300)
+        self.client.set_settings.assert_awaited_once_with(
+            follower.node_id, py_uma.NodeSettings(latency_ms=300)
+        )
+        self.assertEqual(self.options()["latency_ms"], 300)
+        for node in (
+            replace(follower, sources=(usb, HTTP)),
+            replace(follower, audio_version=3),
+        ):
+            self.client.get_node.return_value = node
+            self.player.update_node(node)
+            self.assertNotIn("latency_ms", self.options())
+            with self.assertRaises(PlayerCommandFailed):
+                await self.player.set_option("latency_ms", 300)
+        self.client.set_settings.assert_awaited_once()
+
     async def test_roles_and_local_priorities(self):
-        # Leader owns latency, publishing follower owns codec, inputs stay local.
+        # On v3 the leader owns latency, the publishing follower owns codec.
         publisher = replace(
             SPEAKER,
             node_id=2,

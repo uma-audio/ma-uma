@@ -84,8 +84,25 @@ def player_options(node: NodeSnapshot) -> list[PlayerOption]:
                     },
                 )
             )
-        if (
-            node.role in (Role.LEADER, Role.STANDALONE)
+        sources = node.sources or ()
+        latencies = {
+            source.source_id: source.latency_ms
+            for source in sources
+            if source.latency_ms is not None
+        }
+        if node.audio_version != 3 and latencies and len(latencies) == len(sources):
+            name = "Latency for all local inputs (ms)"
+            latency = settings.latency_ms
+            if latency is None:
+                name = "Latency for all local inputs (ms, mixed)"
+                latency = latencies.get(
+                    node.selected_source_id or 0, latencies[sources[0].source_id]
+                )
+            options.append(_integer("latency_ms", name, latency, 50, 1270))
+        elif (
+            node.audio_version != 4
+            and not latencies
+            and node.role in (Role.LEADER, Role.STANDALONE)
             and settings.latency_ms is not None
         ):
             options.append(

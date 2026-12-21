@@ -304,6 +304,11 @@ def command_set_source_priority(source: int, priority: int) -> tuple[int, bytes]
         pb.SetSourcePriority(source=source, priority=priority).SerializeToString()
 
 
+def command_set_source_latency(source: int, latency_ms: int) -> tuple[int, bytes]:
+    return COMMAND_KINDS["set_source_latency"],\
+        pb.SetSourceLatency(source=source, latency_ms=latency_ms).SerializeToString()
+
+
 def command_set_group_input_order(revision: int, inputs: list[tuple[int, int]]) -> tuple[int, bytes]:
     """Encode the ordered (node ID, source ID) pairs in the pinned Command schema."""
     order = pb.SetGroupInputOrder(revision=revision)
@@ -404,6 +409,7 @@ def _decode_node(node, state: dict) -> None:
 def _decode_source(source) -> dict:
     return {"id": source.id, "name": source.name, "priority": source.priority, "active": source.active,
             "selected": source.selected, "kind": _name(SOURCE_KINDS, source.kind, "other"),
+            "latency_ms": source.latency_ms or None,
             "capabilities": [c for i, c in enumerate(CAPABILITIES) if source.capabilities & (1 << i)]}
 
 

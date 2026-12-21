@@ -160,6 +160,65 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertEqual(self.kitchen.group_members, [])
         self.assertIsNone(self.hall.synced_to)
 
+    async def test_incompatible_audio_versions_preserve_group_and_playback(
+        self,
+    ) -> None:
+        self.client.get_node.side_effect = {
+            self.kitchen.node_id: replace(LEADER, audio_version=4),
+            self.hall.node_id: replace(HALL, audio_version=3),
+        }.get
+        self.hall.media.status = py_uma.MediaStatus(
+            py_uma.MediaOperation(self.hall.node_id, "music", py_uma.MediaKind.MUSIC),
+            py_uma.MediaState.RENDERING,
+            0,
+        )
+        with self.assertRaisesRegex(PlayerCommandFailed, "audio versions"):
+            await self.kitchen.set_members(
+                [self.hall.protocol_id], [self.kitchen.protocol_id]
+            )
+        self.client.leave.assert_not_called()
+        self.client.stop_media.assert_not_called()
+        self.client.join.assert_not_called()
+
+    async def test_unknown_leader_checks_added_and_retained_members(self) -> None:
+        hall = replace(HALL, audio_version=3)
+        desk = replace(HALL, node_id=3, name="Desk", audio_version=4)
+        desk_player = UmaPlayer(self.provider, desk)
+        self.provider.get_protocol.side_effect = {
+            player.protocol_id: player
+            for player in (self.kitchen, self.hall, desk_player)
+        }.get
+        self.client.get_node.side_effect = {
+            node.node_id: node for node in (LEADER, hall, desk)
+        }.get
+        self.hall.media.status = py_uma.MediaStatus(
+            py_uma.MediaOperation(hall.node_id, "music", py_uma.MediaKind.MUSIC),
+            py_uma.MediaState.RENDERING,
+            0,
+        )
+        with self.assertRaisesRegex(PlayerCommandFailed, "audio versions"):
+            await self.kitchen.set_members(
+                [self.hall.protocol_id, desk_player.protocol_id],
+                [self.kitchen.protocol_id],
+            )
+        with self.assertRaisesRegex(PlayerCommandFailed, "audio versions"):
+            await self.kitchen.set_members([desk_player.protocol_id])
+        self.client.leave.assert_not_called()
+        self.client.stop_media.assert_not_called()
+        self.client.join.assert_not_called()
+
+        self.hall.update_node(replace(FOLLOWER, audio_version=3))
+        self.client.leave.return_value = py_uma.GroupChange(hall, KITCHEN)
+        self.client.join.return_value = py_uma.GroupChange(
+            replace(FOLLOWER, node_id=desk.node_id, audio_version=4),
+            replace(LEADER, members=(py_uma.GroupMember(desk.node_id),)),
+        )
+        await self.kitchen.set_members(
+            [desk_player.protocol_id], [self.hall.protocol_id]
+        )
+        self.client.leave.assert_awaited_once_with(hall.node_id)
+        self.client.join.assert_awaited_once_with(desk.node_id, LEADER.node_id)
+
     async def test_single_speaker_uses_the_leader_and_blocks_group_changes(
         self,
     ) -> None:

@@ -54,6 +54,7 @@ class _Candidate:
     endpoint: Endpoint
     node_id: NodeId | None
     name: str | None = None
+    audio_version: int | None = None
 
 
 @dataclass(slots=True)
@@ -64,6 +65,7 @@ class _Watch:
     candidate: _Candidate | None
     name: str | None
     announced_name: str | None
+    audio_version: int | None
     node_id: NodeId | None = None
     availability: Availability = Availability.UNKNOWN
     epoch: int | None = None
@@ -85,8 +87,9 @@ def _service_candidates(info: ServiceInfo) -> tuple[_Candidate, ...] | None:
 
     identity = properties.get(b"id")
     control = properties.get(b"ctl")
+    version = properties.get(b"v")
     if (
-        properties.get(b"v") != b"3"
+        version not in (b"3", b"4")
         or properties.get(b"cv") != b"1"
         or identity is None
         or re.fullmatch(rb"[0-9a-fA-F]{16}", identity) is None
@@ -106,7 +109,7 @@ def _service_candidates(info: ServiceInfo) -> tuple[_Candidate, ...] | None:
 
     name = info.name[: -len(_SERVICE_TYPE) - 1]
     return tuple(
-        _Candidate(Endpoint(host, control_port, audio_port), node_id, name)
+        _Candidate(Endpoint(host, control_port, audio_port), node_id, name, int(version))
         for host in dict.fromkeys(info.parsed_addresses(IPVersion.V4Only))
     )
 
@@ -137,7 +140,7 @@ def _select_candidate(candidates: list[_Candidate], current: _Watch | None) -> _
     manual_audio = [c for c in compatible if c.name is None and c.endpoint.audio_port is not None]
     announced = [c for c in compatible if c.name is not None]
     endpoint = (manual_audio or announced or [selected])[-1].endpoint
-    return _Candidate(endpoint, selected.node_id, announced[-1].name if announced else None)
+    return replace(announced[-1] if announced else selected, endpoint=endpoint)
 
 
 class DiscoveryRegistry:
@@ -317,12 +320,14 @@ class DiscoveryRegistry:
                     selected,
                     selected.name,
                     selected.name,
+                    selected.audio_version,
                 )
             else:
                 if selected.name is not None:
                     if watch.announced_name != selected.name:
                         watch.name = selected.name
                     watch.announced_name = selected.name
+                    watch.audio_version = selected.audio_version
                 watch.candidate = selected
         self._refresh_routes()
 
@@ -358,6 +363,7 @@ class DiscoveryRegistry:
                 replace(
                     snapshot,
                     endpoint=watch.endpoint,
+                    audio_version=watch.audio_version,
                     availability=watch.availability,
                     name=watch.name if watch.name is not None else snapshot.name,
                 )

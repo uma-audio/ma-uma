@@ -288,10 +288,11 @@ class UmaPlayer(PlayerProtocol):
             }
         return self._attr_supported_features
 
-    def _require_groupable(self) -> None:
-        current = self.client.get_node(self.node_id)
-        if self.grouping_locked or (current and current.single_speaker is True):
+    def _require_groupable(self) -> NodeSnapshot:
+        current = self.client.get_node(self.node_id) or self.node
+        if self.grouping_locked or current.single_speaker is True:
             raise PlayerCommandFailed("Separate the speakers in the Uma app first")
+        return current
 
     async def set_members(
         self,
@@ -299,10 +300,24 @@ class UmaPlayer(PlayerProtocol):
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
         """Change membership one speaker at a time, using confirmed topology."""
-        self._require_groupable()
+        leader = self._require_groupable()
+        versions = {leader.group_audio_version}
         for member_id in player_ids_to_add or ():
             if member_id != self.protocol_id:
-                self._member(member_id)._require_groupable()
+                member_node = self._member(member_id)._require_groupable()
+                versions.add(member_node.group_audio_version)
+        if (
+            player_ids_to_add
+            and leader.role is Role.LEADER
+            and self.protocol_id not in (player_ids_to_remove or ())
+        ):
+            for existing in leader.members or ():
+                if protocol_id(existing.node_id) in (player_ids_to_remove or ()):
+                    continue
+                if retained := self.client.get_node(existing.node_id):
+                    versions.add(retained.group_audio_version)
+        if len(versions - {None}) > 1:
+            raise PlayerCommandFailed("Group audio versions must match")
         if self.protocol_id in (player_ids_to_remove or ()):
             await self.ungroup()
         else:
