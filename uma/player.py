@@ -14,7 +14,11 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.helpers.util import is_valid_mac_address
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+)
 from music_assistant.models.setup_flow import SetupFlowError
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
@@ -250,6 +254,7 @@ class UmaPlayer(PlayerProtocol):
             self.logger.debug("Could not read firmware for %s: %s", self.name, err)
 
     async def on_detach(self) -> None:
+        self.provider.overlays.detach(self.media)
         if task := self._version_task:
             self._version_task = None
             task.cancel()
@@ -274,6 +279,10 @@ class UmaPlayer(PlayerProtocol):
                 and not self.available
             ):
                 self._refresh_versions()
+            if self.available and node.availability is not Availability.ONLINE:
+                # A stereo member can join a different group while a clip
+                # is being rendered, without detaching the MA player.
+                self.provider.overlays.detach(self.media)
             self._apply_node(node)
             self.update_state()
 
@@ -358,6 +367,16 @@ class UmaPlayer(PlayerProtocol):
     async def play_media(self, media: PlayerMedia) -> None:
         await self._music_command(self.media.play_media(media))
 
+    @property
+    def announcement_features(self) -> set[AnnouncementFeature]:
+        return {
+            AnnouncementFeature.SUPPORTS_VOLUME,
+            AnnouncementFeature.COORDINATES_START,
+        }
+
+    def _overlay_outputs(self, gain: int) -> dict[UmaMedia, int]:
+        return {self.media: gain}
+
     async def play_announcement(
         self, announcement: PlayerMedia, volume_level: int | None = None
     ) -> None:
@@ -370,7 +389,16 @@ class UmaPlayer(PlayerProtocol):
             # Speaker volume has a cubic taper. Overlay gain is linear and only attenuates.
             if target < current:
                 gain = max(1, round(100 * (target / current) ** 3)) if target else 0
-        await _command(self.media.play_announcement(announcement, gain))
+        group = (announcement.custom_data or {}).get("group_player_id")
+        outputs = self._overlay_outputs(gain)
+        if group or len(outputs) > 1:
+            if self.player is None:
+                raise PlayerUnavailableError("Uma player detached")
+            await self.provider.overlays.play(
+                group, self.player.player_id, announcement, outputs
+            )
+        else:
+            await _command(self.media.play_announcement(announcement, gain))
 
     async def play(self) -> None:
         if self.media.operation is not None:

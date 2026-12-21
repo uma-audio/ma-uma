@@ -16,6 +16,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
 
+from .media import UmaMedia
 from .player import UmaPlayer, _command, protocol_id
 from .py_uma import (
     Availability,
@@ -237,9 +238,22 @@ class StereoPlayer(UmaPlayer):
         self._attr_device_info.model = "Uma stereo pair"
         self._attr_supported_features.discard(PlayerFeature.SET_MEMBERS)
         self._attr_can_group_with = set()
-        # MA sends a synchronized stereo clip through play_media. The single
-        # speaker's native overlay would only play on the left.
-        self._attr_supported_features.discard(PlayerFeature.PLAY_ANNOUNCEMENT)
+        # Music goes to the leader. Each speaker mixes announcements locally.
+        self.right_media = UmaMedia(
+            self.mass, self.client, pair.right, self.protocol_id
+        )
+
+    def _overlay_outputs(self, gain: int) -> dict[UmaMedia, int]:
+        if not self.pair.ready(self.client):
+            raise PlayerUnavailableError("Uma stereo pair is unavailable")
+        # Use the same attenuation on each side to preserve the pair's balance.
+        return {self.media: gain, self.right_media: gain}
+
+    async def on_detach(self) -> None:
+        try:
+            await super().on_detach()
+        finally:
+            await self.right_media.close()
 
     @property
     def grouping_locked(self) -> bool:

@@ -21,6 +21,7 @@ from music_assistant_models.errors import (
 
 from .artwork import inline_cover
 from .group_inputs import Watch, watch_inputs
+from .overlays import GroupOverlays
 from .player import UmaPlayer, protocol_id
 from .py_uma import Availability, Endpoint, NodeSnapshot, UmaClient, UmaError
 from .stereo import STEREO, StereoPair, StereoPlayer, candidate
@@ -41,6 +42,7 @@ class UmaProvider(PlayerProvider):
 
     async def handle_async_init(self) -> None:
         """Start the shared client with the server's persistent identity."""
+        self.overlays = GroupOverlays(self.mass)
         self._resources = AsyncExitStack()
         self._discovery_lock = asyncio.Lock()
         self._pairs: dict[str, StereoPair] = {}

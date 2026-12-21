@@ -184,7 +184,7 @@ class TestStereo(IsolatedAsyncioTestCase):
         self.assertFalse(pair.device_info.identifiers)
         self.assertTrue(pair.grouping_locked)
         self.assertFalse(pair.group_members)
-        self.assertNotIn(PlayerFeature.PLAY_ANNOUNCEMENT, pair.supported_features)
+        self.assertIn(PlayerFeature.PLAY_ANNOUNCEMENT, pair.supported_features)
         self.assertFalse(self.provider.get_multi_channel_candidates())
         with self.assertRaises(UnsupportedFeaturedException):
             await self.provider.remove_multi_channel_speaker(pair.protocol_id, 2)

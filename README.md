@@ -97,14 +97,28 @@ The left speaker receives the stereo stream and leads the right speaker.
 **Combining removes the two individual Uma outputs.** Music Assistant deletes
 an individual player, including its queue and settings, if that was its last
 output. The pair has its own queue. Volume and mute apply to both speakers.
-An announcement temporarily uses the stereo stream. Set up Bluetooth, input
-priorities and the hardware names on the individual speakers before pairing.
+Set up Bluetooth, input priorities and the hardware names on the individual
+speakers before pairing.
 
 The pair stays together across restarts. It is unavailable while either
 speaker is offline or belongs to another group. Remove the stereo player
 to use the speakers separately or regroup them. Uma restores each speaker's
 previous channel when reachable. Keep the provider installed until both
 speakers are back.
+
+## Announce in several rooms
+
+Target a Music Assistant group of Uma speakers or a stereo pair to announce
+over the music. Music Assistant renders one mono clip. The provider prefills
+each speaker below its playback threshold, then sends the next block to all
+speakers together. Network delay and local scheduling can still introduce
+some skew. A single speaker announcement stays in its own room.
+
+When the group cannot stage the clip before playback begins, Music Assistant can
+fall back to playing it through the group music stream. That interrupts the
+music for the duration of the clip. This fallback also applies to groups with
+incompatible outputs and clips longer than about 115 seconds. This leaves
+time to prepare the clip within the speaker's two-minute limit.
 
 ## Test a pushed checkout
 

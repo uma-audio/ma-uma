@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant_models.player import PlayerMedia
 
+    from .overlays import GroupClip
     from .py_uma import MediaOperation, NodeId, UmaClient
 
 
@@ -111,7 +112,14 @@ class UmaMedia:
         async with self._lock:
             await self._command_locked(self._client.stop_media)
 
-    def _clip_url(self, media: PlayerMedia, routes: ExitStack, *, channels: int) -> str:
+    def _clip_url(
+        self,
+        media: PlayerMedia,
+        routes: ExitStack,
+        *,
+        channels: int,
+        clip: GroupClip | None = None,
+    ) -> str:
         """Serve the MA chime and clip in the exact WAV format the speaker accepts."""
         if not media.custom_data:
             raise PlayerCommandFailed("Missing announcement data")
@@ -125,6 +133,8 @@ class UmaMedia:
         )
 
         async def serve(request: web.Request) -> web.StreamResponse:
+            if clip is not None:
+                return await clip.serve(self._node_id, request)
             response = web.StreamResponse(headers={"Content-Type": "audio/wav"})
             await response.prepare(request)
             async with aclosing(
@@ -137,13 +147,17 @@ class UmaMedia:
         routes.callback(streams.register_dynamic_route(path, serve, method="GET"))
         return f"{streams.base_url}{path}"
 
-    async def _announce(self, media: PlayerMedia, gain: int) -> None:
+    async def _announce(
+        self, media: PlayerMedia, gain: int, clip: GroupClip | None
+    ) -> None:
         with ExitStack() as routes:
-            url = self._clip_url(media, routes, channels=1)
+            url = self._clip_url(media, routes, channels=1, clip=clip)
             operation = await self._client.announce(self._node_id, url, gain=gain)
-            await self._wait_for_clip(operation)
+            await self._wait_for_clip(operation, clip)
 
-    async def _wait_for_clip(self, operation: MediaOperation) -> None:
+    async def _wait_for_clip(
+        self, operation: MediaOperation, clip: GroupClip | None
+    ) -> None:
         status = None
         try:
             # Firmware caps an announcement at two minutes.
@@ -156,6 +170,10 @@ class UmaMedia:
         except TimeoutError as err:
             raise PlayerCommandFailed("Uma announcement timed out") from err
         finally:
+            # A stop can take multiple UDP retries. Block all staged HTTP
+            # responses before waiting for that acknowledgement.
+            if clip is not None:
+                clip.abort_if_staging()
             if status is None or not status.state.terminal:
                 with suppress(UmaError):
                     await self._client.stop_media(operation)
@@ -165,12 +183,14 @@ class UmaMedia:
             )
 
     async def play_announcement(
-        self, announcement: PlayerMedia, gain: int = 100
+        self, announcement: PlayerMedia, gain: int = 100, clip: GroupClip | None = None
     ) -> None:
         """Wait for this speaker's overlay without replacing the music operation."""
         if self._announcement:
             raise PlayerCommandFailed("Uma announcement already playing")
-        self._announcement = asyncio.create_task(self._announce(announcement, gain))
+        self._announcement = asyncio.create_task(
+            self._announce(announcement, gain, clip)
+        )
         try:
             await self._announcement
         finally:
