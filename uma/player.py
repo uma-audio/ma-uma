@@ -15,19 +15,27 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.setup_flow import SetupFlowError
+from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
+    ConfigEntryType,
     ContentType,
     ImageType,
     PlaybackState,
     PlayerFeature,
 )
-from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
+from music_assistant_models.errors import (
+    ActionUnavailable,
+    PlayerCommandFailed,
+    PlayerUnavailableError,
+)
 from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.player import DeviceInfo, PlayerMedia, PlayerSource
 
 from . import py_uma
 from .artwork import Cover, inline_cover
 from .bluetooth import BluetoothSettings
+from .device import device_command
 from .media import UmaMedia
 from .options import SOURCE_NAMES, player_options, write_option
 from .py_uma import (
@@ -46,7 +54,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable
 
     from music_assistant.models.player import Player
-    from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry
+    from music_assistant.models.setup_flow import SetupSession
+    from music_assistant_models.config_entries import ConfigActionResult
     from music_assistant_models.player import PlayerOptionValueType
 
     from .provider import UmaProvider
@@ -138,6 +147,51 @@ class UmaPlayer(PlayerProtocol):
         if (result := await self.bluetooth.handle(action)) is not None:
             return result
         return await super().handle_config_action(action)
+
+    @property
+    def setup_flow_available(self) -> bool:
+        return self.available
+
+    async def run_setup_flow(self, session: SetupSession) -> None:
+        """Rename the physical speaker only on explicit form submission."""
+        original = self.node.name
+        field = ConfigEntry(
+            key="uma_speaker_name",
+            type=ConfigEntryType.STRING,
+            label="Name on the Uma speaker",
+            default_value=original,
+            description="Changing this name stops playback and restarts the speaker. "
+            "The name also appears in Bluetooth and network discovery. "
+            "Use up to 31 UTF-8 bytes.",
+        )
+        errors: dict[str, str] = {}
+        while True:
+            values = await session.form(
+                [field], step_id="rename_speaker", last_step=True, errors=errors
+            )
+            name = values[field.key]
+            if not isinstance(name, str) or not name.strip():
+                errors = {field.key: "Enter a speaker name."}
+                continue
+            if name == original or name == self.node.name:
+                break
+            if self.node.name != original:
+                raise SetupFlowError(
+                    "The speaker name changed. Reopen the form to try again."
+                )
+            try:
+                await device_command(self.client, self.node_id, "set-name", name=name)
+            except ValueError:
+                errors = {
+                    field.key: "Use up to 31 UTF-8 bytes without control characters."
+                }
+                continue
+            except ActionUnavailable as err:
+                raise SetupFlowError(str(err)) from err
+            break
+        # The next discovery update supplies the applied name. Do not retain
+        # a desired name that could be replayed after an external rename.
+        await session.finish({})
 
     async def on_attach(self, player: Player) -> None:
         self._apply_node(self.node)

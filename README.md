@@ -64,6 +64,14 @@ Use **Refresh devices** to see paired addresses and connection status. **Forget
 device** removes that pairing from this speaker after confirmation. The phone
 must pair again before it can reconnect.
 
+## Rename a speaker
+
+Open the Uma player's setup flow in Music Assistant and edit **Name on the Uma
+speaker**. Use up to 31 UTF-8 bytes. Saving a changed name interrupts playback
+and restarts that speaker. It comes back under the same device ID. Bluetooth
+and network discovery use the new name. A custom display name set in Music
+Assistant stays local and can override what Music Assistant shows.
+
 ## Test a pushed checkout
 
 Enable SSH in the **Terminal & SSH** app. Run the [installer](scripts/install-haos.sh)
