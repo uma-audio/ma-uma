@@ -13,7 +13,16 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
 
-from .py_uma import AckStatus, CommandRejected, MediaState, MediaStatus, UmaError
+from .py_uma import (
+    AckStatus,
+    Availability,
+    CommandRejected,
+    CommandUncertain,
+    MediaState,
+    MediaStatus,
+    NodeUnavailable,
+    UmaError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -22,6 +31,26 @@ if TYPE_CHECKING:
     from music_assistant_models.player import PlayerMedia
 
     from .py_uma import MediaOperation, NodeId, UmaClient
+
+
+class _BondStart:
+    """Keep the first speaker from playing while another is still accepting the clip."""
+
+    def __init__(self, members: int) -> None:
+        self._remaining = members
+        self._ready: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    def accepted(self) -> None:
+        self._remaining -= 1
+        if not self._remaining and not self._ready.done():
+            self._ready.set_result(True)
+
+    def abort(self) -> None:
+        if not self._ready.done():
+            self._ready.set_result(False)
+
+    async def wait(self) -> bool:
+        return await asyncio.shield(self._ready)
 
 
 class UmaMedia:
@@ -111,7 +140,14 @@ class UmaMedia:
         async with self._lock:
             await self._command_locked(self._client.stop_media)
 
-    def _clip_url(self, media: PlayerMedia, routes: ExitStack, *, channels: int) -> str:
+    def _clip_url(
+        self,
+        media: PlayerMedia,
+        routes: ExitStack,
+        *,
+        channels: int,
+        start: _BondStart | None = None,
+    ) -> str:
         """Serve the MA chime and clip in the exact WAV format the speaker accepts."""
         if not media.custom_data:
             raise PlayerCommandFailed("Missing announcement data")
@@ -125,27 +161,83 @@ class UmaMedia:
         )
 
         async def serve(request: web.Request) -> web.StreamResponse:
+            if start and not await start.wait():
+                raise web.HTTPServiceUnavailable()
             response = web.StreamResponse(headers={"Content-Type": "audio/wav"})
-            await response.prepare(request)
+            try:
+                await response.prepare(request)
+            except ConnectionError:
+                return response
             async with aclosing(
                 streams.get_stream(media, fmt, self._protocol_id)
             ) as audio:
                 async for chunk in audio:
-                    await response.write(chunk)
+                    try:
+                        await response.write(chunk)
+                    except ConnectionError:
+                        break
             return response
 
         routes.callback(streams.register_dynamic_route(path, serve, method="GET"))
         return f"{streams.base_url}{path}"
 
-    async def _announce(self, media: PlayerMedia, gain: int | None) -> None:
-        with ExitStack() as routes:
-            url = self._clip_url(media, routes, channels=1)
-            operation = await self._client.announce(self._node_id, url, gain=gain)
-            await self._wait_for_clip(operation)
+    def _announcement_targets(self) -> tuple[NodeId, ...]:
+        """Address the saved bond, which may be part of a larger playback group."""
+        node = self._client.get_node(self._node_id)
+        if (
+            node is None
+            or node.availability is not Availability.ONLINE
+            or node.single_speaker is None
+        ):
+            raise NodeUnavailable(self._node_id)
+        bond = node.topology
+        if not node.single_speaker and not (bond and bond.representative):
+            return (self._node_id,)
+        if not bond or bond.representative != self._node_id:
+            raise PlayerCommandFailed("Uma bond membership is unavailable")
+        for member_id in bond.members:
+            member = (
+                node if member_id == self._node_id else self._client.get_node(member_id)
+            )
+            if member is None or member.availability is not Availability.ONLINE:
+                raise NodeUnavailable(member_id)
+            if (
+                not member.single_speaker
+                or not member.topology
+                or member.topology.status == "pending"
+                or member.topology.representative != self._node_id
+                or set(member.topology.members) != set(bond.members)
+            ):
+                raise PlayerCommandFailed(
+                    f"Uma node {member_id:016x} has not confirmed the bond"
+                )
+        return bond.members
 
-    async def _wait_for_clip(self, operation: MediaOperation) -> None:
+    async def _announce(self, media: PlayerMedia, gain: int | None) -> None:
+        targets = self._announcement_targets()
+        with ExitStack() as routes:
+            start = _BondStart(len(targets)) if len(targets) > 1 else None
+            if start:
+                routes.callback(start.abort)
+            url = self._clip_url(media, routes, channels=1, start=start)
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for node_id in targets:
+                        group.create_task(self._play_clip(node_id, url, gain, start))
+            except ExceptionGroup as errors:
+                # MA reports one command error for the logical player.
+                raise errors.exceptions[0] from None
+
+    async def _play_clip(
+        self, node_id: NodeId, url: str, gain: int | None, start: _BondStart | None
+    ) -> None:
+        submission = asyncio.create_task(self._client.announce(node_id, url, gain=gain))
         status = None
         try:
+            # Keep the operation handle even if a sibling fails during submission.
+            operation = await asyncio.shield(submission)
+            if start:
+                start.accepted()
             # Firmware caps an announcement at two minutes.
             async with asyncio.timeout(125):
                 while True:
@@ -153,21 +245,35 @@ class UmaMedia:
                     if status.state.terminal:
                         break
                     await asyncio.sleep(0.2)
+        except (CommandRejected, CommandUncertain) as err:
+            if not err.detail:
+                raise
+            raise PlayerCommandFailed(
+                f"Uma announcement failed on {node_id:016x}: {err.detail}"
+            ) from err
         except TimeoutError as err:
             raise PlayerCommandFailed("Uma announcement timed out") from err
         finally:
+            # A stopped speaker may be waiting for HTTP headers before it can exit.
+            if start:
+                start.abort()
             if status is None or not status.state.terminal:
                 with suppress(UmaError):
-                    await self._client.stop_media(operation)
+                    try:
+                        operation = await submission
+                    except CommandUncertain as err:
+                        operation = err.operation
+                    if operation:
+                        await self._client.stop_media(operation)
         if status.state != MediaState.FINISHED:
             raise PlayerCommandFailed(
-                f"Uma announcement failed: {status.error or status.state}"
+                f"Uma announcement failed on {node_id:016x}: {status.error or status.state}"
             )
 
     async def play_announcement(
         self, announcement: PlayerMedia, gain: int | None = None
     ) -> None:
-        """Wait for this speaker's overlay without replacing the music operation."""
+        """Wait for all local overlays without replacing the music operation."""
         if self._announcement:
             raise PlayerCommandFailed("Uma announcement already playing")
         self._announcement = asyncio.create_task(self._announce(announcement, gain))

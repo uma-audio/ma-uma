@@ -14,7 +14,11 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.helpers.util import is_valid_mac_address
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+)
 from music_assistant.models.setup_flow import SetupFlowError
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
@@ -280,12 +284,12 @@ class UmaPlayer(PlayerProtocol):
     @property
     def supported_features(self) -> set[PlayerFeature]:
         if self.grouping_locked:
-            # Native announcements play locally. Let MA use the shared music stream.
-            return self._attr_supported_features - {
-                PlayerFeature.SET_MEMBERS,
-                PlayerFeature.PLAY_ANNOUNCEMENT,
-            }
+            return self._attr_supported_features - {PlayerFeature.SET_MEMBERS}
         return self._attr_supported_features
+
+    @property
+    def announcement_features(self) -> set[AnnouncementFeature]:
+        return {AnnouncementFeature.SUPPORTS_VOLUME, AnnouncementFeature.APPLIES_VOLUME}
 
     def _require_groupable(self) -> None:
         current = self.client.get_node(self.node_id)
