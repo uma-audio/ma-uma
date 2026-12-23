@@ -371,15 +371,11 @@ class UmaPlayer(PlayerProtocol):
     async def play_announcement(
         self, announcement: PlayerMedia, volume_level: int | None = None
     ) -> None:
-        gain = 100
-        current = self.volume_level
-        if volume_level is not None and self.player and current:
-            target = self.mass.players.scale_volume_to_device(
+        gain = volume_level
+        if volume_level is not None and self.player:
+            gain = self.mass.players.scale_volume_to_device(
                 self.player.player_id, volume_level
             )
-            # Speaker volume has a cubic taper. Overlay gain is linear and only attenuates.
-            if target < current:
-                gain = max(1, round(100 * (target / current) ** 3)) if target else 0
         await _command(self.media.play_announcement(announcement, gain))
 
     async def play(self) -> None:

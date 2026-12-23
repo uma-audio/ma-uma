@@ -137,7 +137,7 @@ class UmaMedia:
         routes.callback(streams.register_dynamic_route(path, serve, method="GET"))
         return f"{streams.base_url}{path}"
 
-    async def _announce(self, media: PlayerMedia, gain: int) -> None:
+    async def _announce(self, media: PlayerMedia, gain: int | None) -> None:
         with ExitStack() as routes:
             url = self._clip_url(media, routes, channels=1)
             operation = await self._client.announce(self._node_id, url, gain=gain)
@@ -165,7 +165,7 @@ class UmaMedia:
             )
 
     async def play_announcement(
-        self, announcement: PlayerMedia, gain: int = 100
+        self, announcement: PlayerMedia, gain: int | None = None
     ) -> None:
         """Wait for this speaker's overlay without replacing the music operation."""
         if self._announcement:

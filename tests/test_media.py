@@ -8,7 +8,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, call
 
 from aiohttp import ClientSession
-from music_assistant.constants import ANNOUNCE_ALERT_FILE
+from music_assistant.constants import ANNOUNCE_ALERT_FILE, CONF_MAX_VOLUME
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant_models.enums import MediaType
@@ -25,6 +25,7 @@ from uma.py_uma import (
     MediaState,
     MediaStatus,
     NodeSnapshot,
+    Role,
     UmaClient,
     Volume,
 )
@@ -145,9 +146,11 @@ class TestMedia(IsolatedAsyncioTestCase):
                     self.assertEqual(wav.getsampwidth(), 2)
                     self.assertTrue(wav.readframes(1))
 
-            async def announce(node_id: int, url: str, *, gain: int) -> MediaOperation:
+            async def announce(
+                node_id: int, url: str, *, gain: int | None
+            ) -> MediaOperation:
                 self.assertEqual(node_id, 1)
-                self.assertEqual(gain, 100)
+                self.assertIsNone(gain)
                 await fetch(url, 1)
                 return CLIP
 
@@ -180,7 +183,9 @@ class TestMedia(IsolatedAsyncioTestCase):
 
     async def test_volume_override_keeps_native_overlay_and_music_volume(self) -> None:
         await self.media.play_media(self.track)
-        self.player.update_node(replace(self.player.node, volume=Volume(0.3, False)))
+        self.player.update_node(
+            replace(self.player.node, role=Role.STANDALONE, volume=Volume(0.3, False))
+        )
         mass = self.player.mass
         mass.config.get_player_value.side_effect = lambda _id, _key, default: default
         controller = mass.players = PlayerController(mass)
@@ -196,14 +201,20 @@ class TestMedia(IsolatedAsyncioTestCase):
         self.client.media_status.return_value = MediaStatus(
             CLIP, MediaState.FINISHED, 100
         )
-        for level, gain in ((60, 100), (30, 100), (15, 12), (0, 0)):
+        for level in (None, 60, 30, 15, 0):
             with self.subTest(level=level):
                 route = await controller._resolve_ready_announce_player(
                     target, render, level
                 )
                 self.assertIs(route, self.player)
                 await route.play_announcement(self.clip, level)
-                self.assertEqual(self.client.announce.call_args.kwargs["gain"], gain)
+                self.assertEqual(self.client.announce.call_args.kwargs["gain"], level)
+        self.player.update_node(replace(self.player.node, volume=Volume(0, False)))
+        mass.config.get_player_value.side_effect = lambda _id, key, default: (
+            50 if key == CONF_MAX_VOLUME else default
+        )
+        await self.player.play_announcement(self.clip, 70)
+        self.assertEqual(self.client.announce.call_args.kwargs["gain"], 35)
         self.client.set_volume.assert_not_called()
         self.client.stop_media.assert_not_called()
         self.assertEqual(self.media.operation, MUSIC)

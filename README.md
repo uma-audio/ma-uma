@@ -15,8 +15,14 @@ plays announcements through the shared stream, briefly interrupting music.
 Use the Uma app to separate the speakers or release a follower whose leader
 is gone. The individual players return with their settings and queues.
 
-Uma lowers music during local announcements. You can play an announcement
-more quietly, but its volume cannot exceed the speaker's current level.
+Uma lowers music during local announcements. Each clip has its own volume,
+even when music volume is zero. Music Assistant uses your override or the
+player's announcement settings within the configured limits. If it sends
+no level, the clip uses the speaker's volume at playback start.
+
+The speaker's mute silences both music and announcements. Music Assistant
+temporarily unmutes a muted speaker for a local announcement and restores
+mute afterward.
 
 Use Music Assistant 2.11 or nightly. All speakers need current Uma firmware
 with Conductor audio v4 and control v1.
