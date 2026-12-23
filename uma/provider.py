@@ -9,6 +9,8 @@ from uuid import UUID
 
 from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
 from music_assistant.models.player_provider import PlayerProvider
+from music_assistant_models.enums import EventType
+from music_assistant_models.event import MassEvent
 
 from .artwork import inline_cover
 from .group_inputs import Watch, watch_inputs
@@ -16,6 +18,7 @@ from .player import UmaPlayer, protocol_id
 from .py_uma import Availability, Endpoint, Role, UmaClient, UmaError
 
 if TYPE_CHECKING:
+    from music_assistant.providers.spotify_connect import SpotifyConnectProvider
     from music_assistant_models.config_entries import ConfigEntry
 
 
@@ -87,18 +90,25 @@ class UmaProvider(PlayerProvider):
                 for leader in bonded_leaders.values()
                 for member in leader.members or ()
             }
+            bonded_members.update(
+                node.node_id
+                for node in nodes
+                if node.role is Role.FOLLOWER
+                and (node.single_speaker or node.leader_id in bonded_leaders)
+            )
+            for member_id in bonded_members:
+                identifier = protocol_id(member_id)
+                try:
+                    await self._hide_bonded_member(identifier)
+                except Exception:
+                    self.logger.exception("Could not hide Uma speaker %s", identifier)
             for node in nodes:
+                if node.node_id in bonded_members:
+                    continue
                 identifier = protocol_id(node.node_id)
                 try:
                     player = self.get_protocol(identifier)
-                    if node.node_id in bonded_members or (
-                        node.role is Role.FOLLOWER
-                        and (node.single_speaker or node.leader_id in bonded_leaders)
-                    ):
-                        # Detach their outputs but keep their MA settings and queues.
-                        if player:
-                            await self.mass.players.unregister(identifier)
-                    elif player:
+                    if player:
                         # Keep media handles across temporary disconnections.
                         assert isinstance(player, UmaPlayer)
                         player.update_node(node)
@@ -111,6 +121,31 @@ class UmaProvider(PlayerProvider):
                 except Exception:
                     # A failed attachment must not stop updates for other rooms.
                     self.logger.exception("Could not update Uma speaker %s", identifier)
+
+    async def _hide_bonded_member(self, identifier: str) -> None:
+        """Detach the output but retain the player's settings and queue."""
+        if self.get_protocol(identifier):
+            await self.mass.players.unregister(identifier)
+        # A provider reload may already have detached the protocol.
+        if not (player_id := self.mass.players.get_player_id_of_protocol(identifier)):
+            return
+        player = self.mass.players.get_player(player_id)
+        if player and (player.available or player.attached_protocols):
+            return
+        spotify = cast(
+            "SpotifyConnectProvider | None", self.mass.get_provider("spotify_connect")
+        )
+        if not spotify or player_id not in spotify._connected_player_ids:
+            return
+        advertised = bool(spotify.get_player_audio_sources(player_id))
+        if not advertised and not spotify.initialized.is_set():
+            return
+        # Spotify keeps devices through outages. Its removal handler also waits
+        # for a rename, during which the source is briefly absent. Keep this
+        # event local to Spotify so MA retains the player.
+        await spotify._on_player_event(MassEvent(EventType.PLAYER_REMOVED, player_id))
+        if advertised:
+            self.mass.players.trigger_player_update(player_id)
 
     async def resolve_image(self, path: str) -> bytes | None:
         """Resolve only a current publisher's cover. MA caches the bytes by path."""

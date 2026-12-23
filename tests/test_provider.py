@@ -3,14 +3,19 @@
 import asyncio
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, create_autospec, patch, sentinel
 
 from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
+from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player_provider import PlayerProvider
+from music_assistant.providers.spotify_connect import SpotifyConnectProvider
+from music_assistant.providers.spotify_connect.go_librespot import GoLibrespotBackend
 from music_assistant_models.config_entries import ProviderConfig
-from music_assistant_models.enums import ProviderFeature, ProviderType
+from music_assistant_models.enums import EventType, ProviderFeature, ProviderType
+from music_assistant_models.event import MassEvent
 from music_assistant_models.provider import ProviderManifest
 
 import uma
@@ -42,6 +47,7 @@ class TestUma(IsolatedAsyncioTestCase):
             get_protocol=self.protocols.get,
         )
         self.players.wants_protocol.return_value = True
+        self.players.get_player_id_of_protocol.return_value = None
         self.mass = Mock(
             spec=MusicAssistant,
             cache=Mock(),
@@ -221,6 +227,150 @@ class TestUma(IsolatedAsyncioTestCase):
         await self.provider.discover_players()
         self.assertTrue(self.protocols[protocol_id(SPEAKER.node_id)].available)
         self.client.leave.assert_not_called()
+
+    async def _start_spotify(self) -> tuple[SpotifyConnectProvider, AsyncMock]:
+        member = replace(SPEAKER, node_id=2, name="Hall")
+        leader = replace(
+            SPEAKER, role=Role.LEADER, members=(py_uma.GroupMember(member.node_id),)
+        )
+        self.client.nodes.return_value = (leader, member)
+        await self.provider.discover_players()
+
+        # MA keeps the player and its settings after the protocol detaches.
+        ids = {protocol_id(leader.node_id): "p_room", protocol_id(2): "p_member"}
+        players = {
+            pid: SimpleNamespace(
+                player_id=pid,
+                name=self.protocols[key].name,
+                available=True,
+                attached_protocols={key: self.protocols[key]},
+            )
+            for key, pid in ids.items()
+        }
+
+        async def unregister(key: str) -> None:
+            self.protocols.pop(key)
+            player = players[ids[key]]
+            player.attached_protocols.pop(key)
+            player.available = bool(player.attached_protocols)
+
+        self.players.unregister.side_effect = unregister
+        self.players.get_player_id_of_protocol.side_effect = ids.get
+        self.players.get_player.side_effect = players.get
+        self.players.resolve_player_id.side_effect = lambda pid: pid
+        self.players.iter_players.return_value = players.values()
+        self.mass.cache_path = "/tmp"
+        self.mass.config.get.return_value = {}
+        config = Mock(values={}, instance_id="spotify_connect")
+        config.name = "Spotify Connect"
+        config.get_value.side_effect = {CONF_CONNECTED_PLAYERS: list(players)}.get
+        spotify = SpotifyConnectProvider(
+            self.mass, Mock(domain="spotify_connect"), config
+        )
+        self.mass.get_provider.side_effect = {"spotify_connect": spotify}.get
+        self.enterContext(patch.object(GoLibrespotBackend, "start"))
+        stop = self.enterContext(patch.object(GoLibrespotBackend, "stop"))
+        await spotify.loaded_in_mass()
+        spotify.initialized.set()
+        self.addAsyncCleanup(spotify.unload)
+        self.players.trigger_player_update.reset_mock()
+        return spotify, stop
+
+    async def test_bond_withdraws_only_the_followers_spotify_device(self) -> None:
+        spotify, stop = await self._start_spotify()
+        leader, member = self.client.nodes.return_value
+        on_event = self.mass.subscribe.call_args.args[0]
+        (room_source,) = spotify.get_player_audio_sources("p_room")
+        (member_source,) = spotify.get_player_audio_sources("p_member")
+
+        self.client.nodes.return_value = (replace(leader, single_speaker=True), member)
+        await self.provider.discover_players()
+        await on_event(MassEvent(EventType.PLAYER_UPDATED, "p_member"))
+        await self.provider.discover_players()
+        self.assertEqual(spotify.get_player_audio_sources("p_member"), [])
+        self.assertIs(spotify.get_player_audio_sources("p_room")[0], room_source)
+        stop.assert_awaited_once()
+        self.players.trigger_player_update.assert_called_once_with("p_member")
+        self.mass.signal_event.assert_not_called()
+        self.players.remove_protocol.assert_not_called()
+
+        self.client.nodes.return_value = (leader, member)
+        await self.provider.discover_players()
+        self.players.get_player("p_member").available = True
+        await on_event(MassEvent(EventType.PLAYER_UPDATED, "p_member"))
+        self.assertEqual(
+            spotify.get_player_audio_sources("p_member")[0].uri, member_source.uri
+        )
+
+    async def test_bond_during_spotify_device_rename(self) -> None:
+        spotify, stop = await self._start_spotify()
+        leader, member = self.client.nodes.return_value
+        on_event = self.mass.subscribe.call_args.args[0]
+        stopping = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def hold_stop() -> None:
+            stopping.set()
+            await resume.wait()
+
+        stop.side_effect = hold_stop
+        self.players.get_player("p_member").name = "Hallway"
+        event = MassEvent(EventType.PLAYER_UPDATED, "p_member")
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            tasks.create_task(on_event(event))
+            try:
+                await stopping.wait()
+                self.assertEqual(spotify.get_player_audio_sources("p_member"), [])
+                self.client.nodes.return_value = (
+                    replace(leader, single_speaker=True),
+                    member,
+                )
+                tasks.create_task(self.provider.discover_players())
+                while self.players.get_player("p_member").available:
+                    await asyncio.sleep(0)
+            finally:
+                resume.set()
+        await on_event(event)
+        self.assertEqual(spotify.get_player_audio_sources("p_member"), [])
+        self.assertEqual(stop.await_count, 2)
+
+    async def test_bond_while_uma_is_detached_preserves_other_outputs(self) -> None:
+        self.client.nodes.return_value = (
+            replace(
+                SPEAKER,
+                role=Role.LEADER,
+                single_speaker=True,
+                members=(py_uma.GroupMember(2), py_uma.GroupMember(3)),
+            ),
+        )
+        self.players.get_player_id_of_protocol.side_effect = {
+            protocol_id(2): "p_hidden",
+            protocol_id(3): "p_shared",
+        }.get
+        self.players.get_player.side_effect = {
+            "p_hidden": Mock(available=False, attached_protocols={}),
+            "p_shared": Mock(
+                available=True, attached_protocols={"other": sentinel.output}
+            ),
+        }.get
+        spotify = create_autospec(SpotifyConnectProvider, instance=True)
+        spotify._connected_player_ids = ("p_hidden", "p_shared")
+        spotify.initialized = asyncio.Event()
+        spotify.get_player_audio_sources.return_value = []
+        self.mass.get_provider.return_value = spotify
+        await self.provider.discover_players()
+        spotify.initialized.set()
+        spotify._connected_player_ids = ()
+        await self.provider.discover_players()
+        spotify._on_player_event.assert_not_awaited()
+
+        spotify._connected_player_ids = ("p_hidden", "p_shared")
+        spotify.get_player_audio_sources.return_value = [sentinel.source]
+        await self.provider.discover_players()
+        self.players.unregister.assert_not_awaited()
+        spotify._on_player_event.assert_awaited_once_with(
+            MassEvent(EventType.PLAYER_REMOVED, "p_hidden")
+        )
 
     async def test_bluetooth_artwork_follows_the_publisher(self) -> None:
         art = py_uma.Artwork(42, size=6, content_type="image/jpeg")
