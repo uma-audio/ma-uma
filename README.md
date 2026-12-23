@@ -10,8 +10,10 @@ announcements from Music Assistant. Each player reports changes made on
 the speakers themselves.
 
 Mark a group as a single speaker in the Uma app to show just its leader
-in Music Assistant. All members share volume and mute. Music Assistant
-plays announcements through the shared stream, briefly interrupting music.
+in Music Assistant. All members share volume and mute. An announcement to
+that player plays on the bonded speakers while music continues. Other
+devices in the same playback group do not receive the announcement.
+Each speaker starts as soon as it buffers the clip, so timing can vary slightly.
 Use the Uma app to separate the speakers or release a follower whose leader
 is gone. The individual players return with their settings and queues.
 

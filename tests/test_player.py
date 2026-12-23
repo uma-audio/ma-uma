@@ -247,7 +247,7 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertEqual(player.group_members, [])
         self.assertEqual(player.can_group_with, set())
         self.assertNotIn(PlayerFeature.SET_MEMBERS, player.supported_features)
-        self.assertNotIn(PlayerFeature.PLAY_ANNOUNCEMENT, player.supported_features)
+        self.assertIn(PlayerFeature.PLAY_ANNOUNCEMENT, player.supported_features)
 
         quiet = replace(bonded, volume=py_uma.Volume(0.35, False))
         self.client.set_volume.side_effect = [
