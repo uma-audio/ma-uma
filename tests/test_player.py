@@ -105,6 +105,8 @@ class TestUmaPlayer(IsolatedAsyncioTestCase):
         self.assertEqual(entries[CONF_OUTPUT_CHANNELS].value, "stereo")
         self.assertTrue(entries[CONF_OUTPUT_CHANNELS].hidden)
         self.assertEqual(entries[CONF_ENABLE_ICY_METADATA].value, "disabled")
+        self.assertEqual(entries[CONF_ENABLE_ICY_METADATA].default_value, "disabled")
+        self.assertTrue(entries[CONF_ENABLE_ICY_METADATA].hidden)
 
     async def test_version_read_reconnect_and_detach(self) -> None:
         cancelled = asyncio.Event()

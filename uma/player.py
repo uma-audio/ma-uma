@@ -9,7 +9,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from music_assistant.constants import (
-    CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED,
+    CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN,
     CONF_ENTRY_OUTPUT_CHANNELS,
     PlaybackQuality,
 )
@@ -137,7 +137,7 @@ class UmaPlayer(PlayerProtocol):
         """Keep music strictly stereo, with no metadata interleaved in the audio."""
         return [
             replace(CONF_ENTRY_OUTPUT_CHANNELS, value="stereo", hidden=True),
-            CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED,
+            replace(CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN, value="disabled"),
             *self.bluetooth.entries(),
         ]
 
