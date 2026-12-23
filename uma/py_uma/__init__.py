@@ -22,6 +22,8 @@ from .models import (
     FeatureKind,
     GroupChange,
     GroupMember,
+    GroupPeer,
+    GroupTopology,
     MediaFormat,
     MediaKind,
     MediaOperation,
@@ -47,6 +49,7 @@ from .models import (
     SpeakerSnapshot,
     Volume,
 )
+from .voice import VoiceRun
 
 __all__ = [
     "AckStatus",
@@ -64,6 +67,8 @@ __all__ = [
     "GroupChange",
     "GroupConvergenceError",
     "GroupMember",
+    "GroupPeer",
+    "GroupTopology",
     "MediaFormat",
     "MediaKind",
     "MediaOperation",
@@ -91,5 +96,6 @@ __all__ = [
     "UmaClient",
     "UmaError",
     "UnknownNode",
+    "VoiceRun",
     "Volume",
 ]

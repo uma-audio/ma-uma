@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from math import isfinite
 
 from . import conductor
@@ -9,7 +10,7 @@ from ._discovery import DiscoveryRegistry
 from ._nodes import NodeDirectory, NodeObservation
 from ._player_state import project_state
 from ._runtime import CommandAck
-from ._transport import AsyncTransport, StateUpdate, TransportUpdate
+from ._transport import AsyncTransport, StateUpdate, TopologyUpdate, TransportUpdate
 from .errors import (
     AckStatus,
     CommandRejected,
@@ -22,6 +23,7 @@ from .models import (
     Availability,
     CodecSettings,
     GroupChange,
+    GroupTopology,
     NodeId,
     NodeSettings,
     NodeSnapshot,
@@ -59,6 +61,34 @@ def _follows(node: NodeSnapshot, leader_id: NodeId) -> bool:
 
 def _has_member(node: NodeSnapshot, member_id: NodeId) -> bool:
     return node.members is not None and any(member.node_id == member_id for member in node.members)
+
+
+def _matches_route(node: NodeSnapshot, topology: GroupTopology) -> bool:
+    return (
+        topology.leader_id == node.leader_id
+        and topology.leader_instance == (node.leader_instance or 0)
+        and bool(topology.representative) == node.single_speaker
+    )
+
+
+def _joined_room(node: NodeSnapshot, leader: NodeSnapshot, room: GroupTopology) -> bool:
+    destination = leader.topology
+    if (
+        destination is None
+        or not _matches_route(leader, destination)
+        or leader.role is not Role.LEADER
+        or not _follows(node, leader.node_id)
+        or node.leader_instance != leader.leader_instance
+    ):
+        return False
+    # Reservations appear before the physical subscriptions are complete.
+    roster = {peer.node_id: peer.representative for peer in destination.playback}
+    return all(
+        _has_member(leader, member)
+        and member in roster
+        and roster[member] == room.representative
+        for member in room.members or (node.node_id,)
+    )
 
 
 def _same_stream(first: NodeSnapshot, second: NodeSnapshot) -> bool:
@@ -122,14 +152,18 @@ class PlayerControl:
         return self._transport.subscribe(self._update)
 
     def _update(self, update: TransportUpdate) -> None:
-        if not isinstance(update, StateUpdate) or update.node_id is None:
+        if not isinstance(update, (StateUpdate, TopologyUpdate)) or update.node_id is None:
             return
         if not self._discovery.accepts(update):
             return
         previous = self._nodes.observe(update.node_id)
         assert previous is not None
-        snapshot = project_state(previous.snapshot, update.payload)
         watch = update.generation, update.epoch
+        if isinstance(update, TopologyUpdate):
+            if previous.watch == watch:
+                self._nodes.publish(replace(previous.snapshot, topology=update.topology))
+            return
+        snapshot = replace(project_state(previous.snapshot, update.payload), topology=update.topology)
         if previous.watch != watch or not _same_stream(previous.snapshot, snapshot):
             self._track_changes.pop(update.node_id, None)
         elif _changed_track(previous.snapshot.now_playing, snapshot.now_playing):
@@ -274,6 +308,105 @@ class PlayerControl:
         leader = self._nodes.lookup(leader_id) if leader_id is not None else None
         return GroupChange(self._nodes.lookup(original.node_id) or original, leader, former)
 
+    @staticmethod
+    def _topology(node: NodeSnapshot) -> GroupTopology:
+        topology = node.topology
+        if topology is None or not _matches_route(node, topology):
+            raise CommandRejected(node.node_id, AckStatus.NOT_SUPPORTED)
+        if topology.status == "pending":
+            raise CommandRejected(node.node_id, AckStatus.BUSY)
+        return topology
+
+    async def _edit_room(
+        self, node: NodeSnapshot, action: str, timeout: float, leader: NodeSnapshot | None = None,
+    ) -> NodeSnapshot:
+        topology = self._topology(node)
+        member = topology.representative not in (None, node.node_id)
+        if (
+            member != (action == "release")
+            or (member and node.subscribed_to_leader)
+            or (action == "unpair" and not topology.representative)
+        ):
+            raise CommandRejected(node.node_id, AckStatus.NOT_SUPPORTED)
+        old_leader = (
+            self._current(node.leader_id)
+            if action == "detach" and node.leader_id is not None
+            else None
+        )
+        _, observable = self._former_followers(node)
+        operation = conductor._random(32)
+        if leader is not None:
+            destination = self._topology(leader)
+            leader_watch = self._require_current(leader.node_id).watch
+            endpoint = self._nodes.resolve(leader.node_id)
+            if not endpoint.audio_port or not destination.leader_instance:
+                raise NodeUnavailable(leader.node_id)
+            request = conductor.command_edit_group(
+                action, operation, topology.revision, address=endpoint.host, port=endpoint.audio_port,
+                leader_id=leader.node_id, leader_instance=destination.leader_instance,
+            )
+        else:
+            request = conductor.command_edit_group(action, operation, topology.revision)
+        node_id = node.node_id
+        ack = await self._transport.command(
+            node_id, self._nodes.resolve(node_id), request, timeout=timeout,
+            expected_watch=self._require_current(node_id).watch,
+        )
+        if ack.status not in (AckStatus.OK, AckStatus.PENDING):
+            raise CommandRejected(node_id, ack.status)
+
+        def completed(current: NodeSnapshot) -> bool:
+            state = current.topology
+            if state is None or state.operation != operation:
+                return False
+            if state.status == "failed":
+                raise CommandRejected(node_id, AckStatus.FAILED)
+            if state.status != "succeeded" or not _matches_route(current, state):
+                return False
+            if action in ("unpair", "release"):
+                return not state.representative and current.role is not Role.FOLLOWER
+            if state.representative != topology.representative or state.members != topology.members:
+                return False
+            if leader is not None:
+                target = self._fresh(leader.node_id, ack, watch=leader_watch)
+                return (
+                    target is not None
+                    and current.leader_instance == destination.leader_instance
+                    and _joined_room(current, target.snapshot, topology)
+                )
+            room = set(topology.members or (node_id,))
+            if (
+                current.role is Role.FOLLOWER
+                or current.leader_id != node_id
+                or any(peer.node_id not in room for peer in state.playback)
+                or any(peer.node_id not in room for peer in current.members or ())
+            ):
+                return False
+            if action == "dissolve":
+                return all(self._detached(peer, node_id, ack) for peer in observable if peer not in room)
+            if old_leader is None:
+                return True
+            previous = self._fresh(old_leader.snapshot.node_id, ack, watch=old_leader.watch)
+            if previous is None or previous.snapshot.members is None:
+                return False
+            previous_route = previous.snapshot.topology
+            return (
+                not any(_has_member(previous.snapshot, peer) for peer in room)
+                and (previous_route is None or all(
+                    peer.node_id not in room for peer in previous_route.playback
+                ))
+            )
+
+        return await self._readback(node_id, ack, timeout, completed)
+
+    async def unpair(self, node_id: NodeId, *, timeout: float) -> NodeSnapshot:
+        node = self._require_current(node_id).snapshot
+        return await self._edit_room(node, "unpair", timeout)
+
+    async def release_orphan(self, node_id: NodeId, *, timeout: float) -> NodeSnapshot:
+        node = self._require_current(node_id).snapshot
+        return await self._edit_room(node, "release", timeout)
+
     async def join(self, node_id: NodeId, leader_id: NodeId, *, timeout: float) -> GroupChange:
         if node_id == leader_id:
             raise ValueError("a node cannot join itself")
@@ -286,6 +419,35 @@ class PlayerControl:
             raise NodeUnavailable(node_id)
         if leader.role is None:
             raise NodeUnavailable(leader_id)
+        bonded = any(n.single_speaker or (n.topology and n.topology.has_bonds)
+                     for n in (node, leader))
+        # Moving an ordinary group leader dissolves its old group. A room
+        # operation only moves an independent room and never splits a bond.
+        if bonded:
+            source = self._topology(node)
+            destination = self._topology(leader)
+            if source.representative not in (None, node_id):
+                raise CommandRejected(node_id, AckStatus.NOT_SUPPORTED)
+            members = source.members or (node_id,)
+            if _joined_room(node, leader, source):
+                return GroupChange(node, leader)
+            if (
+                node.role is Role.FOLLOWER
+                or any(peer.node_id not in members for peer in source.playback)
+                or any(peer.node_id not in members for peer in node.members or ())
+            ):
+                raise CommandRejected(node_id, AckStatus.NOT_SUPPORTED)
+            if set(members).intersection(peer.node_id for peer in destination.playback):
+                raise CommandRejected(leader_id, AckStatus.NOT_SUPPORTED, detail="rooms overlap")
+            if len(members) > destination.free_slots:
+                raise CommandRejected(leader_id, AckStatus.INCOMPLETE, detail="insufficient physical slots")
+            try:
+                await self._edit_room(node, "join", timeout, leader)
+            except CommandUncertain as error:
+                raise GroupConvergenceError(
+                    self._group_change(node, leader_id, ()), detail="room join did not converge"
+                ) from error
+            return self._group_change(node, leader_id, ())
         if (
             _follows(node, leader_id)
             and leader.role is Role.LEADER
@@ -293,9 +455,6 @@ class PlayerControl:
         ):
             return GroupChange(node, leader)
 
-        for participant in (node, leader):
-            if participant.single_speaker:
-                raise CommandRejected(participant.node_id, AckStatus.NOT_SUPPORTED)
         endpoint = self._nodes.resolve(leader_id)
         if endpoint.audio_port is None:
             raise ValueError("the leader needs a known IPv4 audio endpoint")
@@ -332,15 +491,25 @@ class PlayerControl:
             raise NodeUnavailable(node_id)
         leader_id = node.leader_id if node.role is Role.FOLLOWER else None
         former, observable = self._former_followers(node)
+        # A standalone room retains its ticket even after a different room
+        # has unpaired. Its own follower snapshot has no playback roster.
+        if node.single_speaker or node.topology:
+            action = "detach" if leader_id is not None else "dissolve"
+            topology = self._topology(node)
+            former = tuple(member for member in former if member not in topology.members)
+            try:
+                await self._edit_room(node, action, timeout)
+            except CommandUncertain as error:
+                raise GroupConvergenceError(
+                    self._group_change(node, leader_id, former), detail="room leave did not converge"
+                ) from error
+            return self._group_change(node, leader_id, former)
 
         def converged(detached: NodeSnapshot) -> bool:
             if detached.role is not Role.STANDALONE:
                 return False
             if leader_id is None:
                 return all(self._detached(member_id, node_id, ack) for member_id in observable)
-            # A bonded follower can be released locally after its leader is gone.
-            if node.single_speaker and not node.subscribed_to_leader:
-                return True
             leader = self._fresh(leader_id, ack)
             return (
                 leader is not None
@@ -366,6 +535,10 @@ class PlayerControl:
             raise NodeUnavailable(leader_id)
         if leader.role is Role.FOLLOWER:
             raise CommandRejected(leader_id, AckStatus.NOT_LEADER)
+        if leader.topology and leader.topology.has_bonds:
+            topology = self._topology(leader)
+            if any(peer.representative != leader_id for peer in topology.playback):
+                raise CommandRejected(leader_id, AckStatus.NOT_SUPPORTED)
         return await self._apply(
             leader_id,
             conductor.command_set_single_speaker(enabled),
@@ -412,7 +585,9 @@ class PlayerControl:
         wire = _level(level)
         leader = self._leader(self._require_current(node_id).snapshot).snapshot
         if leader.single_speaker:
-            return await self.set_volume(leader.node_id, level=level, muted=None, timeout=timeout)
+            topology = self._topology(leader)
+            if all(peer.node_id in topology.members for peer in topology.playback):
+                return await self.set_volume(leader.node_id, level=level, muted=None, timeout=timeout)
         if leader.volume is None or leader.members is None:
             raise NodeUnavailable(leader.node_id)
         # Group volume scales from the loudest reported member. The leader

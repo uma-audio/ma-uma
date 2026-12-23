@@ -27,7 +27,7 @@ _TRANSIENT_ACKS = (AckStatus.BUSY, AckStatus.STALE, AckStatus.NOT_SUBSCRIBED)
 
 
 type _OperationKey = tuple[NodeId, str]
-type _Arguments = tuple[MediaKind, str, int]
+type _Arguments = tuple[MediaKind, str, int | None]
 type _Claim = tuple[MediaKind, NodeId] | _OperationKey
 type _Watch = tuple[int, int]
 
@@ -157,7 +157,7 @@ class DeviceMedia:
         identifier = uuid4().hex if operation_id is None else operation_id
         arguments = media_command("play-music", operation=identifier, url=url)
         deadline = self._deadline(timeout)
-        signature = (MediaKind.MUSIC, url, 100)
+        signature = (MediaKind.MUSIC, url, None)
         refreshed = False
         while True:
             acceptor = self._music_acceptor(node_id, identifier)
@@ -328,7 +328,7 @@ class DeviceMedia:
             gain=gain,
         )
         deadline = self._deadline(timeout)
-        signature = (MediaKind.ANNOUNCEMENT, url, 100 if gain is None else gain)
+        signature = (MediaKind.ANNOUNCEMENT, url, gain)
         try:
             async with self._reserve(operation, selected=node_id, deadline=deadline):
                 _, confirming_watch = (

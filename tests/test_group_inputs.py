@@ -277,7 +277,7 @@ class TestConductorGroupInputs(IsolatedAsyncioTestCase):
                         self.assertEqual(request.session, sub.session)
                         self.assertEqual(
                             request.topics,
-                            conductor.STATE_TOPICS
+                            conductor.PLAYER_TOPICS
                             | pb.TOPIC_GROUP_INPUTS
                             | pb.TOPIC_DEVICE,
                         )

@@ -15,7 +15,7 @@ from typing import ClassVar, Literal
 from . import conductor
 from ._runtime import CommandAck
 from .errors import AckStatus, CommandUncertain, NodeUnavailable
-from .models import Availability, Endpoint, NodeId
+from .models import Availability, Endpoint, GroupTopology, NodeId
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +49,13 @@ class StateUpdate(_PeerUpdate):
     revision: int
     payload: bytes
     name: str | None
+    topology: GroupTopology | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TopologyUpdate(_PeerUpdate):
+    kind: ClassVar[Literal["topology"]] = "topology"
+    topology: GroupTopology
 
 
 type SampleKind = Literal["debug", "monitor", "device", "log"]
@@ -61,7 +68,7 @@ class SampleUpdate(_PeerUpdate):
     received_wall_time: float
 
 
-type TransportUpdate = GrantUpdate | LivenessUpdate | StateUpdate | SampleUpdate
+type TransportUpdate = GrantUpdate | LivenessUpdate | StateUpdate | TopologyUpdate | SampleUpdate
 
 _SAMPLE_KINDS: dict[int, SampleKind] = {
     conductor.DEBUG: "debug",
@@ -197,7 +204,11 @@ class AsyncTransport:
         elif packet_type == conductor.STATE:
             state = subscription.state
             assert state is not None
-            update = StateUpdate(*peer, state["sequence"], state["revision"], payload, state.get("name"))
+            update = StateUpdate(*peer, state["sequence"], state["revision"], payload, state.get("name"),
+                                 subscription.topology)
+        elif packet_type == conductor.GROUP_TOPOLOGY:
+            assert subscription.topology is not None
+            update = TopologyUpdate(*peer, subscription.topology)
         else:
             update = SampleUpdate(*peer, _SAMPLE_KINDS[packet_type], payload, time.time())
         self._loop.call_soon_threadsafe(self._deliver, update)
