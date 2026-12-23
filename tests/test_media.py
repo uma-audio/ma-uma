@@ -3,11 +3,13 @@
 import asyncio
 import io
 import wave
+from contextlib import ExitStack
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, call
 
-from aiohttp import ClientSession
+from aiohttp import ClientConnectionResetError, ClientSession
+from aiohttp.test_utils import make_mocked_request
 from music_assistant.constants import (
     ANNOUNCE_ALERT_FILE,
     CONF_ANNOUNCE_VOLUME_STRATEGY,
@@ -147,12 +149,16 @@ class TestMedia(IsolatedAsyncioTestCase):
         await self.media.play_media(self.track)
         self.assertEqual(self.client.play_music.await_count, 2)
 
-    async def test_announcement_audio_and_route_lifetime(self) -> None:
-        """Fetch both native and synchronized group clips over loopback HTTP."""
+    async def _start_server(self) -> None:
         server = self.streams._server
         await server.setup("127.0.0.1", 0)
         self.addAsyncCleanup(server.close)
         self.streams._base_url = f"http://127.0.0.1:{server.port}"
+
+    async def test_announcement_audio_and_route_lifetime(self) -> None:
+        """Fetch both native and synchronized group clips over loopback HTTP."""
+        await self._start_server()
+        server = self.streams._server
         async with ClientSession() as session:
 
             async def fetch(url: str, channels: int) -> None:
@@ -192,6 +198,35 @@ class TestMedia(IsolatedAsyncioTestCase):
             await self.media.poll()
             self.assertFalse(server._dynamic_routes)
             self.assertEqual(self.streams.announcement_renderer.active_renders, 0)
+
+    async def test_clip_disconnect_closes_reader_and_source_errors_propagate(
+        self,
+    ) -> None:
+        closed = asyncio.Event()
+
+        async def stream(*args):
+            try:
+                yield b"audio"
+                raise ConnectionResetError("source disconnected")
+            finally:
+                closed.set()
+
+        self.streams.get_stream = stream
+        with ExitStack() as routes:
+            self.media._clip_url(self.clip, routes, channels=1)
+            (serve,) = self.streams._server._dynamic_routes.values()
+            request = make_mocked_request("GET", "/clip.wav")
+            request.writer.write_headers = AsyncMock(
+                side_effect=ClientConnectionResetError
+            )
+            await serve(request)
+            self.assertFalse(closed.is_set())
+            request = make_mocked_request("GET", "/clip.wav")
+            request.writer.write = AsyncMock(side_effect=ClientConnectionResetError)
+            await serve(request)
+            self.assertTrue(closed.is_set())
+            with self.assertRaisesRegex(ConnectionResetError, "source disconnected"):
+                await serve(make_mocked_request("GET", "/clip.wav"))
 
     async def test_failed_announcement_releases_route(self) -> None:
         self.client.media_status.return_value = MediaStatus(
@@ -283,27 +318,28 @@ class TestMedia(IsolatedAsyncioTestCase):
         self.assertNotIn(
             AnnouncementFeature.COORDINATES_START, self.player.announcement_features
         )
+        await self._start_server()
         server = self.streams._server
-        await server.setup("127.0.0.1", 0)
-        self.addAsyncCleanup(server.close)
-        self.streams._base_url = f"http://127.0.0.1:{server.port}"
         async with ClientSession() as session:
 
-            async def fetch(
+            async def fetch(operation: MediaOperation) -> MediaStatus:
+                async with session.get(urls[operation.node_id]) as response:
+                    self.assertEqual(response.status, 200)
+                    audio[operation.node_id] = await response.read()
+                return MediaStatus(operation, MediaState.FINISHED, 100)
+
+            async def submit(
                 node_id: int, url: str, *, gain: int | None
             ) -> MediaOperation:
-                async with session.get(url) as response:
-                    self.assertEqual(response.status, 200)
-                    audio[node_id] = await response.read()
+                urls[node_id] = url
                 return replace(CLIP, node_id=node_id)
 
-            self.client.announce.side_effect = fetch
-            self.client.media_status.side_effect = lambda op: MediaStatus(
-                op, MediaState.FINISHED, 100
-            )
+            self.client.announce.side_effect = submit
+            self.client.media_status.side_effect = fetch
             for level, expected in ((None, None), (70, 35)):
                 with self.subTest(level=level):
                     audio = {}
+                    urls = {}
                     self.client.reset_mock()
                     data = await controller._build_announce_data(
                         target.player_id,
@@ -379,6 +415,83 @@ class TestMedia(IsolatedAsyncioTestCase):
         self.client.stop_media.assert_awaited_once_with(CLIP)
         self.assertEqual(self.media.operation, MUSIC)
         self.assertFalse(self.streams._server._dynamic_routes)
+
+    async def test_first_bond_request_waits_for_the_second_speaker(self) -> None:
+        self._bond()
+        await self._start_server()
+        self.streams.get_stream = Mock(wraps=self.streams.get_stream)
+        async with ClientSession() as session:
+            for outcome in ("accepted", "busy", "cancelled"):
+                with self.subTest(outcome=outcome):
+                    self.streams.get_stream.reset_mock()
+                    async with asyncio.timeout(2):
+                        await self._check_bond_start(session, outcome)
+
+    async def _check_bond_start(self, session: ClientSession, outcome: str) -> None:
+        server = self.streams._server
+        accepted = asyncio.Event()
+        requested = asyncio.Event()
+        reply = asyncio.Event()
+        received = asyncio.Event()
+
+        def register(path, handler, *, method):
+            async def observe(request):
+                requested.set()
+                return await handler(request)
+
+            return server.register_dynamic_route(path, observe, method)
+
+        async def submit(node_id: int, url: str, *, gain: int | None) -> MediaOperation:
+            if node_id == 2:
+                await reply.wait()
+                if outcome == "busy":
+                    raise CommandRejected(node_id, AckStatus.BUSY)
+            return replace(CLIP, node_id=node_id)
+
+        async def status(operation: MediaOperation) -> MediaStatus:
+            accepted.set()
+            await received.wait()
+            return MediaStatus(operation, MediaState.FINISHED, 100)
+
+        async def stop(operation: MediaOperation) -> MediaStatus:
+            # A speaker blocked in its GET cannot finish stopping yet.
+            await received.wait()
+            return MediaStatus(operation, MediaState.CANCELLED, 0)
+
+        self.streams.register_dynamic_route = register
+        self.client.announce.side_effect = submit
+        self.client.media_status.side_effect = status
+        self.client.stop_media.side_effect = stop
+        task = asyncio.create_task(self.player.play_announcement(self.clip))
+        try:
+            await accepted.wait()
+            url = self.client.announce.call_args.args[1]
+            fetch = asyncio.create_task(session.get(url))
+            await requested.wait()
+            self.streams.get_stream.assert_not_called()
+            if outcome == "cancelled":
+                task.cancel()
+            else:
+                reply.set()
+            async with await fetch as response:
+                if outcome == "accepted":
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue((await response.read()).startswith(b"RIFF"))
+                else:
+                    self.assertEqual(response.status, 503)
+                    self.streams.get_stream.assert_not_called()
+        finally:
+            reply.set()
+            received.set()
+        if outcome == "busy":
+            with self.assertRaisesRegex(PlayerCommandFailed, "returned busy"):
+                await task
+        elif outcome == "cancelled":
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        self.assertFalse(server._dynamic_routes)
 
     async def test_volume_override_keeps_native_overlay_and_music_volume(self) -> None:
         await self.media.play_media(self.track)

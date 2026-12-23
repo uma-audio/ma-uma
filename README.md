@@ -144,7 +144,7 @@ the commit below, replace the directory and check that the
 [manifest requirements](uma/manifest.json) match its `pyproject.toml`.
 
 ```sh
-revision=396c9f6301ad7b028cec6cdd9af4cd2c7f490543
+revision=2688c11953c0cd1d6f7bba50a2ae0ab3fa686de5
 git rm -r -- uma/py_uma
 git -C ../py-uma archive "$revision" src/py_uma | tar -x -C uma --strip-components=1
 git -C ../py-uma show "$revision:LICENSE" > uma/py_uma/LICENSE

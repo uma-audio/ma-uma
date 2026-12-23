@@ -363,7 +363,13 @@ class DeviceMedia:
                 # Allow time for a readback if the submit Ack is lost.
                 now = asyncio.get_running_loop().time()
                 dispatch_deadline = deadline - min(1.0, (deadline - now) / 2)
-                status = await self._wire(operation, arguments, dispatch_deadline, watch=watch)
+                status = await self._wire(
+                    operation,
+                    arguments,
+                    dispatch_deadline,
+                    watch=watch,
+                    retry_busy=operation.kind is MediaKind.ANNOUNCEMENT,
+                )
             except CommandUncertain as error:
                 status = await self._confirm_submission(submission, submission, error, deadline)
             except (CommandRejected, NodeUnavailable, UnknownNode):
@@ -451,6 +457,7 @@ class DeviceMedia:
         deadline: float,
         *,
         watch: _Watch | None = None,
+        retry_busy: bool = False,
     ) -> MediaStatus:
         node_id = operation.node_id
         endpoint = self._nodes.resolve(node_id)
@@ -465,6 +472,7 @@ class DeviceMedia:
                     arguments,
                     timeout=remaining,
                     expected_watch=watch,
+                    retry_busy_until=deadline if retry_busy else None,
                 )
         except TimeoutError:
             raise CommandUncertain(node_id, operation=operation) from None

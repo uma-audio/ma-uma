@@ -33,6 +33,26 @@ if TYPE_CHECKING:
     from .py_uma import MediaOperation, NodeId, UmaClient
 
 
+class _BondStart:
+    """Keep the first speaker from playing while another is still accepting the clip."""
+
+    def __init__(self, members: int) -> None:
+        self._remaining = members
+        self._ready: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    def accepted(self) -> None:
+        self._remaining -= 1
+        if not self._remaining and not self._ready.done():
+            self._ready.set_result(True)
+
+    def abort(self) -> None:
+        if not self._ready.done():
+            self._ready.set_result(False)
+
+    async def wait(self) -> bool:
+        return await asyncio.shield(self._ready)
+
+
 class UmaMedia:
     """Keep music controls tied to the accepting speaker across group changes."""
 
@@ -120,7 +140,14 @@ class UmaMedia:
         async with self._lock:
             await self._command_locked(self._client.stop_media)
 
-    def _clip_url(self, media: PlayerMedia, routes: ExitStack, *, channels: int) -> str:
+    def _clip_url(
+        self,
+        media: PlayerMedia,
+        routes: ExitStack,
+        *,
+        channels: int,
+        start: _BondStart | None = None,
+    ) -> str:
         """Serve the MA chime and clip in the exact WAV format the speaker accepts."""
         if not media.custom_data:
             raise PlayerCommandFailed("Missing announcement data")
@@ -134,13 +161,21 @@ class UmaMedia:
         )
 
         async def serve(request: web.Request) -> web.StreamResponse:
+            if start and not await start.wait():
+                raise web.HTTPServiceUnavailable()
             response = web.StreamResponse(headers={"Content-Type": "audio/wav"})
-            await response.prepare(request)
+            try:
+                await response.prepare(request)
+            except ConnectionError:
+                return response
             async with aclosing(
                 streams.get_stream(media, fmt, self._protocol_id)
             ) as audio:
                 async for chunk in audio:
-                    await response.write(chunk)
+                    try:
+                        await response.write(chunk)
+                    except ConnectionError:
+                        break
             return response
 
         routes.callback(streams.register_dynamic_route(path, serve, method="GET"))
@@ -181,21 +216,28 @@ class UmaMedia:
     async def _announce(self, media: PlayerMedia, gain: int | None) -> None:
         targets = self._announcement_targets()
         with ExitStack() as routes:
-            url = self._clip_url(media, routes, channels=1)
+            start = _BondStart(len(targets)) if len(targets) > 1 else None
+            if start:
+                routes.callback(start.abort)
+            url = self._clip_url(media, routes, channels=1, start=start)
             try:
                 async with asyncio.TaskGroup() as group:
                     for node_id in targets:
-                        group.create_task(self._play_clip(node_id, url, gain))
+                        group.create_task(self._play_clip(node_id, url, gain, start))
             except ExceptionGroup as errors:
                 # MA reports one command error for the logical player.
                 raise errors.exceptions[0] from None
 
-    async def _play_clip(self, node_id: NodeId, url: str, gain: int | None) -> None:
+    async def _play_clip(
+        self, node_id: NodeId, url: str, gain: int | None, start: _BondStart | None
+    ) -> None:
         submission = asyncio.create_task(self._client.announce(node_id, url, gain=gain))
         status = None
         try:
             # Keep the operation handle even if a sibling fails during submission.
             operation = await asyncio.shield(submission)
+            if start:
+                start.accepted()
             # Firmware caps an announcement at two minutes.
             async with asyncio.timeout(125):
                 while True:
@@ -212,6 +254,9 @@ class UmaMedia:
         except TimeoutError as err:
             raise PlayerCommandFailed("Uma announcement timed out") from err
         finally:
+            # A stopped speaker may be waiting for HTTP headers before it can exit.
+            if start:
+                start.abort()
             if status is None or not status.state.terminal:
                 with suppress(UmaError):
                     try:
