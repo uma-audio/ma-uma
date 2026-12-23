@@ -35,6 +35,7 @@ class AckStatus(StrEnum):
     BUSY = "busy"
     STALE_REVISION = "stale_revision"
     INCOMPLETE = "incomplete"
+    PENDING = "pending"
 
 
 class CommandRejected(UmaError):

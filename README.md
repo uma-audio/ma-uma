@@ -15,8 +15,14 @@ plays announcements through the shared stream, briefly interrupting music.
 Use the Uma app to separate the speakers or release a follower whose leader
 is gone. The individual players return with their settings and queues.
 
-Uma lowers music during local announcements. You can play an announcement
-more quietly, but its volume cannot exceed the speaker's current level.
+Uma lowers music during local announcements. Each clip has its own volume,
+even when music volume is zero. Music Assistant uses your override or the
+player's announcement settings within the configured limits. If it sends
+no level, the clip uses the speaker's volume at playback start.
+
+The speaker's mute silences both music and announcements. Music Assistant
+temporarily unmutes a muted speaker for a local announcement and restores
+mute afterward.
 
 Use Music Assistant 2.11 or nightly. All speakers need current Uma firmware
 with Conductor audio v4 and control v1.
@@ -136,7 +142,7 @@ the commit below, replace the directory and check that the
 [manifest requirements](uma/manifest.json) match its `pyproject.toml`.
 
 ```sh
-revision=c98e6e6e028c95307be311cc1be3d214fd7aba2f
+revision=396c9f6301ad7b028cec6cdd9af4cd2c7f490543
 git rm -r -- uma/py_uma
 git -C ../py-uma archive "$revision" src/py_uma | tar -x -C uma --strip-components=1
 git -C ../py-uma show "$revision:LICENSE" > uma/py_uma/LICENSE

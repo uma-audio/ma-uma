@@ -32,6 +32,7 @@ from google.protobuf.message import DecodeError, Message  # type: ignore[import-
 
 from ._generated import conductor_control_pb2
 from .device_state import BRIDGE_DEVICE_SCHEMA, parse_device_state
+from .models import GroupPeer, GroupTopology
 
 pb: Any = conductor_control_pb2  # protoc constructs the symbols at runtime
 
@@ -46,8 +47,8 @@ MAX_PAYLOAD = MAX_DATAGRAM - HEADER.size
 
 # Packet types.
 SUBSCRIBE, SUBSCRIBE_REPLY, UNSUBSCRIBE, STATE, COMMAND, ACK, ARTWORK_REQUEST, ARTWORK_CHUNK, MONITOR, DEBUG,\
-    DEVICE, LOG, GROUP_INPUTS = range(0x30, 0x3D)
-_AUDIO_TYPES = frozenset((*range(0x01, 0x04), *range(0x10, 0x1F), 0x20, 0x21))
+    DEVICE, LOG, GROUP_INPUTS, GROUP_TOPOLOGY = range(0x30, 0x3E)
+_AUDIO_TYPES = frozenset((*range(0x01, 0x04), *range(0x10, 0x1F), 0x20, 0x21, 0x22, 0x23))
 _MANDATORY_CAPABILITIES = pb.CAPABILITY_PLAY | pb.CAPABILITY_PAUSE
 
 
@@ -69,9 +70,13 @@ def _flag_names(enum, prefix: str) -> list[str]:
 # Subscription topics.
 TOPICS = {name: 1 << bit for bit, name in enumerate(_flag_names(pb.Topic, "TOPIC_"))}
 STATE_TOPICS = 0x0F  # what State carries
+PLAYER_TOPICS = STATE_TOPICS | TOPICS["group_topology"]
 DEFAULT_TOPICS = 0x1F  # State and Debug
 
 SUBSCRIBE_STATUS = _enum_names(pb.SubscribeStatus, "SUBSCRIBE_STATUS_")
+GROUP_ACTIONS = _enum_names(pb.GroupAction, "GROUP_ACTION_")
+GROUP_NAME_SCOPES = _enum_names(pb.GroupNameScope, "GROUP_NAME_SCOPE_")
+GROUP_OPERATIONS = _enum_names(pb.GroupOperation, "GROUP_OPERATION_")
 ACK_STATUS = _enum_names(pb.AckStatus, "ACK_STATUS_")
 # A command's kind is its field number in Command's oneof.
 COMMAND_KINDS = {field.name: field.number for field in pb.Command.DESCRIPTOR.oneofs_by_name["kind"].fields}
@@ -150,7 +155,7 @@ _VALUE_LIMITS = {
 
 
 def encode(sender: int, packet_type: int, payload: bytes) -> bytes:
-    if not SUBSCRIBE <= packet_type <= GROUP_INPUTS:
+    if not SUBSCRIBE <= packet_type <= GROUP_TOPOLOGY:
         raise ValueError("invalid control packet type")
     if len(payload) > MAX_PAYLOAD:
         raise ValueError(f"control datagram exceeds {MAX_DATAGRAM} bytes")
@@ -168,7 +173,7 @@ def _decode_header(datagram: bytes, *, audio: bool) -> Optional[tuple[int, int, 
     if audio:
         if version != AUDIO_VERSION or packet_type not in _AUDIO_TYPES:
             return None
-    elif version != VERSION or not SUBSCRIBE <= packet_type <= GROUP_INPUTS:
+    elif version != VERSION or not SUBSCRIBE <= packet_type <= GROUP_TOPOLOGY:
         return None
     return packet_type, sender, datagram[HEADER.size:]
 
@@ -210,7 +215,7 @@ def _parse(message_class, payload: bytes):
     message = message_class()
     try:
         message.ParseFromString(payload)
-    except DecodeError:
+    except (DecodeError, UnicodeDecodeError):
         return None
     return message if _valid_fields(message) else None
 
@@ -346,6 +351,55 @@ def command_set_single_speaker(enabled: bool) -> tuple[int, bytes]:
     return COMMAND_KINDS["set_single_speaker"], pb.SetSingleSpeaker(enabled=enabled).SerializeToString()
 
 
+def command_edit_group(action: str, operation: int, revision: int, *,
+                       address: str | None = None, port: int = 0, leader_id: int = 0,
+                       leader_instance: int = 0) -> tuple[int, bytes]:
+    """One room operation. A join names the verified destination clock."""
+    if not operation or not revision:
+        raise ValueError("nonzero operation and topology revision required")
+    edit = pb.GroupEdit(action=GROUP_ACTIONS.index(action), operation=operation, revision=revision)
+    if action == "join":
+        if not address or not 1 <= port <= 65535 or not leader_id or not leader_instance:
+            raise ValueError("join requires a playback leader, instance and endpoint")
+        edit.leader.CopyFrom(pb.Endpoint(address=int.from_bytes(socket.inet_pton(socket.AF_INET, address), "big"),
+                                         port=port))
+        edit.leader_id = leader_id
+        edit.leader_instance = leader_instance
+    elif address is not None or port or leader_id or leader_instance:
+        raise ValueError("only a join takes a destination")
+    return COMMAND_KINDS["edit_group"], edit.SerializeToString()
+
+
+# Unicode White_Space plus U+FEFF. Python's default strip also removes U+001C … U+001F.
+_NAME_WHITESPACE = (
+    "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def _group_name(name: str) -> str | None:
+    if not isinstance(name, str):
+        return None
+    name = name.strip(_NAME_WHITESPACE)
+    if (any(ord(c) < 32 or c in "\x7f\ufffe\uffff" or "\ud800" <= c <= "\udfff" for c in name)
+            or len(name.encode("utf-8")) > 31):
+        return None
+    return name
+
+
+def command_set_group_name(scope: str, revision: int, name: str) -> tuple[int, bytes]:
+    """Name playback or a bond at the owner's topology revision. Blank clears the name."""
+    if scope not in ("playback", "bond"):
+        raise ValueError("scope must be playback or bond")
+    if type(revision) is not int or not 1 <= revision <= 0xFFFFFFFF:
+        raise ValueError("a nonzero 32-bit topology revision is required")
+    trimmed = _group_name(name)
+    if trimmed is None:
+        raise ValueError("group names must be valid speaker text of at most 31 UTF-8 bytes")
+    setting = pb.SetGroupName(scope=GROUP_NAME_SCOPES.index(scope), revision=revision, name=trimmed)
+    return COMMAND_KINDS["set_group_name"], setting.SerializeToString()
+
+
 def command_join(address: str, port: int) -> tuple[int, bytes]:
     leader = pb.Endpoint(address=int.from_bytes(socket.inet_aton(address), "big"), port=port)
     return COMMAND_KINDS["join"], pb.Join(leader=leader).SerializeToString()
@@ -451,6 +505,48 @@ def _decode_now_playing(playing) -> dict:
         "position_ms": playing.position_ms if playing.HasField("position_ms") else None,
         "artwork_url": artwork["url"] if artwork and artwork["kind"] == "url" else None, "artwork": artwork,
     }
+
+
+def decode_group_topology(sender: int, payload: bytes) -> tuple[int, GroupTopology] | None:
+    message = _parse(pb.GroupTopology, payload)
+    if (message is None or not message.revision or not 1 <= message.capacity <= 11
+            or message.free_slots >= message.capacity or not 0 <= message.status < len(GROUP_OPERATIONS)
+            or bool(message.operation) != bool(message.status)):
+        return None
+    members = tuple(message.members)
+    rooms = {peer.id: peer.representative for peer in message.playback}
+    if (not sender or len(members) > message.capacity or len(set(members)) != len(members)
+            or 0 in members or len(members) == 1 or len(rooms) != len(message.playback)
+            or 0 in rooms or bool(members) != bool(message.representative)
+            or (members and (sender not in members or message.representative not in members))):
+        return None
+    if message.leader_id == sender:
+        # Only the playback leader reports reserved places. Representatives must
+        # belong to their own room, and the sender's saved list must agree.
+        if (not message.leader_instance or len(rooms) + message.free_slots != message.capacity
+                or rooms.get(sender) != message.representative
+                or any(rep and rooms.get(rep) != rep for rep in rooms.values())
+                or {peer for peer, rep in rooms.items() if rep == sender} != set(members)):
+            return None
+    elif rooms or message.free_slots:
+        return None
+    if message.HasField("group_name") and (
+        message.leader_id != sender or not any((rep or peer) != sender for peer, rep in rooms.items())
+        or not message.group_name or _group_name(message.group_name) != message.group_name
+    ):
+        return None
+    if message.HasField("bond_name") and (
+        message.representative != sender
+        or not message.bond_name or _group_name(message.bond_name) != message.bond_name
+    ):
+        return None
+    return message.sequence, GroupTopology(
+        message.revision, message.representative or None, members, message.leader_id or None,
+        message.leader_instance, message.capacity, message.free_slots, message.operation,
+        _name(GROUP_OPERATIONS, message.status),
+        tuple(GroupPeer(peer.id, peer.representative or None) for peer in message.playback),
+        message.group_name or None, message.bond_name or None,
+    )
 
 
 def decode_state(sender: int, payload: bytes, *, _granted: int | None = None) -> Optional[dict]:
@@ -624,6 +720,8 @@ class Subscription:
     granted: Optional[int] = None  # what the node said it sends; None until accepted
     debug: Optional[dict] = None  # the latest Debug sample
     debug_sequence: Optional[int] = None
+    topology: GroupTopology | None = None
+    topology_sequence: int | None = None
     monitor: Optional[dict] = None  # the latest Monitor sample
     device: Optional[dict] = None  # {"sequence", "schema", "parts": {index: body}}
     expected_node_id: int | None = None
@@ -636,6 +734,7 @@ class Subscription:
     device_part_count: int = 0
     _sent_topics: int | None = field(default=None, init=False, repr=False)
     _device_schema_floor: int | None = field(default=None, init=False, repr=False)
+    _last_topology: float = field(default=0.0, init=False, repr=False)
 
     @property
     def endpoint(self) -> tuple[str, int]:
@@ -660,6 +759,9 @@ class Subscription:
         self.sequence = None
         self.revision = None
         self.debug_sequence = None
+        self.topology = None
+        self.topology_sequence = None
+        self._last_topology = 0.0
         self.debug = None
         self.monitor = None
         self.device = None
@@ -816,6 +918,8 @@ class ControlClient:
             elif subscription.topics == topics:
                 return subscription
             subscription.topics = topics
+            if not topics & TOPICS["group_topology"]:
+                subscription.topology = None
             if not topics & TOPICS["debug"]:
                 subscription.debug = None  # no longer merged into the states to come
             if generation:
@@ -1087,6 +1191,14 @@ class ControlClient:
         self._chunk_event.set()
         self._emit(subscription, SUBSCRIBE_REPLY, now)
 
+    def _recover_sequence(self, subscription: Subscription, last: float, now: float) -> None:
+        # A delayed pre-reboot packet can put the sequence ahead of the live stream.
+        # Require a fresh grant instead of trusting an old packet after a long gap.
+        if now - last >= STALE_AFTER:
+            subscription.session = _random(32)
+            self._lose_subscription(subscription, "lost", now)
+            subscription.next_keepalive = 0.0
+
     def _keepalive_loop(self) -> None:
         while not self._stopped.wait(0.05):
             now = time.monotonic()
@@ -1170,6 +1282,8 @@ class ControlClient:
             if ((subscription.granted or 0) ^ reply["topics"]) & STATE_TOPICS:
                 subscription.state = None
                 subscription.last_state = 0.0
+            if not reply["topics"] & TOPICS["group_topology"]:
+                subscription.topology = None
             subscription.last_reply = status
             subscription.cookie = reply["cookie"]
             subscription.granted = reply["topics"]
@@ -1243,15 +1357,27 @@ class ControlClient:
         arguments: tuple = ()
         if packet_type == STATE and topics & STATE_TOPICS:
             state = decode_state(sender, payload, _granted=topics)
-            if (state is None or state["sequence"] == subscription.sequence
+            if state is None:
+                return None, ()
+            if (state["sequence"] == subscription.sequence
                     or _older(state["sequence"], subscription.sequence)
                     or _older(state["revision"], subscription.revision)):
+                self._recover_sequence(subscription, subscription.last_state, now)
                 return None, ()
             subscription.sequence = state["sequence"]
             subscription.revision = state["revision"]
             subscription.state = merge_debug(state, subscription.debug) if subscription.debug else state
             subscription.last_state = now
             callback = self.on_state
+        elif packet_type == GROUP_TOPOLOGY and topics & TOPICS["group_topology"]:
+            topology = decode_group_topology(sender, payload)
+            if topology is None:
+                return None, ()
+            if topology[0] == subscription.topology_sequence or _older(topology[0], subscription.topology_sequence):
+                self._recover_sequence(subscription, subscription._last_topology, now)
+                return None, ()
+            subscription.topology_sequence, subscription.topology = topology
+            subscription._last_topology = now
         elif packet_type == DEBUG and topics & TOPICS["debug"]:
             debug = decode_debug(sender, payload)
             if debug is None or debug["sequence"] == subscription.debug_sequence or _older(

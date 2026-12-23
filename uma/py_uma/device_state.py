@@ -59,6 +59,8 @@ def device_state_dict(state: Message) -> dict[str, Any]:
     # Other parts of a multipart sample carry no player or hardware readings.
     if not state.HasField("speaker"):
         del values["speaker"]
+    elif not state.speaker.HasField("microphone_privacy"):
+        del values["speaker"]["microphone_privacy"]
     firmware = values.pop("firmware")
     memory, log = values["memory"], values["log"]
     values.update(

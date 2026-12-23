@@ -208,7 +208,7 @@ class DiagnosticsController:
 
     def _set_topics(self, route: tuple[Endpoint, int], topics: DiagnosticTopic) -> None:
         endpoint, generation = route
-        self._transport.set_topics(endpoint, generation=generation, topics=conductor.STATE_TOPICS | topics)
+        self._transport.set_topics(endpoint, generation=generation, topics=conductor.PLAYER_TOPICS | topics)
 
     def _sync_route(self, node_id: NodeId, feed: _Feed) -> bool:
         route = self._discovery.diagnostic_route(node_id)
@@ -258,7 +258,7 @@ class DiagnosticsController:
 
     @staticmethod
     def _grant(feed: _Feed, update: GrantUpdate) -> None:
-        if update.requested_topics != (conductor.STATE_TOPICS | feed.requested):
+        if update.requested_topics != (conductor.PLAYER_TOPICS | feed.requested):
             return
         feed.granted = DiagnosticTopic(update.topics or 0) & feed.requested
         feed.confirmed = feed.requested

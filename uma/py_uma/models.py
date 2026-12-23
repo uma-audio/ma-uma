@@ -143,6 +143,34 @@ class NowPlaying:
 
 
 @dataclass(frozen=True, slots=True)
+class GroupPeer:
+    node_id: NodeId
+    representative: NodeId | None
+
+
+@dataclass(frozen=True, slots=True)
+class GroupTopology:
+    """Saved bond, playback route, owner-published names and last membership operation."""
+
+    revision: int
+    representative: NodeId | None
+    members: tuple[NodeId, ...]
+    leader_id: NodeId | None
+    leader_instance: int
+    capacity: int
+    free_slots: int
+    operation: int
+    status: str
+    playback: tuple[GroupPeer, ...]
+    group_name: str | None = None
+    bond_name: str | None = None
+
+    @property
+    def has_bonds(self) -> bool:
+        return bool(self.representative or any(peer.representative for peer in self.playback))
+
+
+@dataclass(frozen=True, slots=True)
 class NodeSnapshot:
     """Latest state for a stable node ID, including last-known offline state.
 
@@ -171,6 +199,8 @@ class NodeSnapshot:
     publisher_instance: int | None = None
     publisher_source: int | None = None
     single_speaker: bool | None = None
+    leader_instance: int | None = None
+    topology: GroupTopology | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +314,7 @@ class SpeakerInfo:
     player_actions: tuple[PlayerAction, ...]
     formats: tuple[MediaFormat, ...]
     catalog_revision: int
+    voice_port: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,3 +360,4 @@ class SpeakerSnapshot:
     player: PlayerState
     values: Mapping[str, float | str | None]
     received_at: float
+    microphone_privacy: bool | None = None

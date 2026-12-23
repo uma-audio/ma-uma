@@ -20,7 +20,7 @@ from .errors import NodeUnavailable
 from .models import Availability, Endpoint, NodeId, NodeSnapshot
 
 _SERVICE_TYPE = "_conductor._udp.local."
-_CORE_TOPICS = 0x0F
+_CORE_TOPICS = conductor.PLAYER_TOPICS
 _MAX_NODE_ID = (1 << 64) - 1
 _LOGGER = logging.getLogger(__name__)
 
@@ -451,7 +451,7 @@ class DiscoveryRegistry:
         if update.kind == "grant" and getattr(update, "status", None) == "accepted":
             first_grant = watch.node_id is None
             topics = getattr(update, "topics", None)
-            state_topics = _CORE_TOPICS if topics is None else topics & _CORE_TOPICS
+            state_topics = conductor.STATE_TOPICS if topics is None else topics & conductor.STATE_TOPICS
             if not watch.accepted or watch.epoch != update.epoch or watch.state_topics != state_topics:
                 watch.ready = not state_topics
             watch.state_topics = state_topics
